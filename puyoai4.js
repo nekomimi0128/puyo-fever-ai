@@ -1,6 +1,31 @@
 'use strict';
 /*
- * Puyo Puyo Fever 1P AI v4 — TurboWarp custom extension.
+ * Puyo Puyo Fever 1P AI v7 — TurboWarp custom extension.
+ * (Extension id / block interface intentionally unchanged from v4 —
+ * the Scratch bridge references them. v6 = v5's internal changes —
+ * ama-transfer items 1–3 plus a plan-scoped eval cache — with the
+ * operative search budget merged from the v4w experiment: work
+ * units, not wall clock. See the work-unit budget block below.)
+ * v7 = v6 + ONE change (fix 1 from the seed-635199033 diagnosis):
+ * death terminal propagation. The beam no longer expands states
+ * whose board isDead (dead boards are terminal), and a root whose
+ * resulting board isDead is pinned to DEATH_VALUE — never updated
+ * by descendant values. Pre-fix, a dead root's descendants could
+ * "resurrect" (a deeper clear reopens the choke cell) and that
+ * impossible line's value won the cross-depth fallback comparison
+ * over a live firing root. Shipped default budget: 450k work
+ * units (PLAN_BUDGET_MS 187.5). Nothing else differs from v6.
+ *  1. Remain-structure + trigger-room (get_chi) terms reusing
+ *     potential1's best-trigger resolve (ama §3.6).
+ *  2. potential2: bounded multi-drop quiescence — completes an
+ *     existing 2/3-group with at most 2 dropped puyos, key puyos
+ *     charged (ama §3.1). TUNE-gated (TUNE.pot2); default set by A/B.
+ *  3. Expected-value root selection over futures sampled from the
+ *     visible queue's own shapes/colours (the character's tsuno
+ *     distribution as realised in this match), top roots only
+ *     (ama §3.2, reduced form). TUNE-gated (TUNE.ev); default set
+ *     by A/B / budget measurement.
+ * Fever's own verified score/bonus/rate tables are untouched.
  *
  * All heavy work (engine-faithful simulation + beam search + evaluation)
  * lives here in JavaScript. The Scratch side is a thin bridge in the AI
@@ -80,13 +105,86 @@ const SHAPES = [
 const AXIS_INDEX = { '1': 0, '2': 1, 't': 2, 'n': 3 };
 
 // Search tuning.
-const PLAN_BUDGET_MS = 125;      // hard per-plan wall-clock budget
+const PLAN_BUDGET_MS = 187.5;    // reference budget (ms) the work budget is calibrated from; 187.5 * 2400 = 450,000 units (shipped default, Hakuho decision 2026-12-10)
 const BEAM_WIDTH = 90;           // beam width per depth
 const MAX_PIECES = 8;            // current + up to 7 from the queue
 const DEATH_VALUE = -1000000;
 // Optional experiment overrides (used by the Node tuning harness only;
 // absent in TurboWarp, where the defaults apply).
 const TUNE = (typeof globalThis !== 'undefined' && globalThis.__PUYO_TUNE) || {};
+
+// ------------------------------------------------------- work-unit budget
+// Merged from ai_ext_v4w.js: the search budget is counted in WORK
+// UNITS, not wall-clock milliseconds. The wall-clock variant (v4/v5)
+// sets a Date.now() deadline; under CPU contention (a browser tab
+// during an online match, a loaded VM) the process is descheduled
+// while the clock keeps running, so the deadline burned budget the
+// search never got to spend and strength collapsed (paired 100-game
+// held-out: >=10 chains 53 -> 20). Counting work instead makes the
+// amount of search — and therefore the strength — independent of
+// scheduling load. A generous wall-clock cap remains purely as a
+// runaway guard.
+// Units are charged for every high-variance operation, all drawn
+// from the one plan-wide pool (WORK_LEFT):
+//   - beam / EV-extension node expansion (placement + resolve +
+//     fire evaluation): COST_EXPANSION
+//   - evalBoardFull computation (cache misses only — a hit reuses an
+//     already-paid result): COST_EVAL
+//   - potential1 trigger resolve: COST_POT_RESOLVE
+//   - potential2 completion resolve: COST_POT2_RESOLVE (pot2 has no
+//     pool of its own; its 12-try cap bounds one call to <= 12
+//     charges, so the plan total stays bounded by the single budget)
+//   - threshold-3 virtual-chain resolve inside evalBoardFull:
+//     COST_VC_RESOLVE
+// WORK_PER_MS converts the ms-denominated budget (st.budgetMs /
+// TUNE.budgetMs / PLAN_BUDGET_MS) into units. Calibration (measured
+// on the 170 captured states, bench_work/measure_units.mjs): a full
+// unbounded search spends avg ~1.01M units ≈ ~426 CPU-ms, i.e.
+// ~2380 units per CPU-ms; descheduling inflates wall time but not
+// CPU time, so the CPU-based ratio is load-independent. 2400
+// units/ms makes a 125 ms budget ≈ 300k units. The shipped v7
+// default is 187.5 ms ≈ 450k units (30-game shuffled bench:
+// >=8 chains 29/30, >=10 23/30, avg plan ~158 ms — accepted by
+// Hakuho 2026-12-10).
+const WORK_PER_MS = 2400;
+const WALL_CAP_MS = 500;         // runaway guard only, not the budget
+const COST_EXPANSION = 40;
+const COST_EVAL = 100;
+const COST_POT_RESOLVE = 60;
+const COST_POT2_RESOLVE = 60;
+const COST_VC_RESOLVE = 40;
+
+// Work units remaining in the planFromState call currently running,
+// and its wall-clock runaway guard. potential1 / potential2 /
+// evalBoardFull consult WORK_LEFT so a single expensive evaluation
+// degrades gracefully near the budget instead of overrunning it:
+// out of work, potential1 returns its best-so-far, potential2 keeps
+// its best completion, and the threshold-3 virtual-chain resolve is
+// skipped. Both are Infinity whenever no search is running (direct
+// calls, unit tests) = unchanged behavior.
+let WORK_LEFT = Infinity;
+let WALL_DEADLINE = Infinity;
+
+// Plan-call-scoped eval cache (ama §3.3, reduced form): board
+// signature -> evalBoardFull result. evalBoardFull is the planner's
+// most expensive unit and the same board is re-evaluated across
+// depths and across the root/beam boundary within one plan call.
+// Active only while planFromState runs (null otherwise); the chain
+// table is fixed within a call, so cached results stay exact.
+let EVAL_CACHE = null;
+function boardSig(b) {
+  let s = '';
+  for (let i = 0; i < 160; i++) s += String.fromCharCode(b[i]);
+  return s;
+}
+
+// v5 feature gates. TUNE overrides win; the defaults below are the
+// shipped settings, set from shuffled-seed A/B measurements
+// (paired 20-game set, seed base 1088124952 — see v5_work/ab_*.log).
+const POT2_DEFAULT_ON = true;  // A/B verdict: ON (§3.1: >=10 6->8, max 11->12 over item-1-only)
+const EV_DEFAULT_ON = false;   // A/B verdict: harness-only (§3.2: no additive gain over pot2, E ~= C)
+function pot2Enabled() { return TUNE.pot2 != null ? !!Number(TUNE.pot2) : POT2_DEFAULT_ON; }
+function evEnabled() { return TUNE.ev != null ? !!Number(TUNE.ev) : EV_DEFAULT_ON; }
 
 // ------------------------------------------------------------------ parsing
 function parseBoard(str) {
@@ -548,12 +646,59 @@ function virtualChains(board, chainTable) {
   return resolve(board, chainTable, 3).chains;
 }
 
+// Chain-tail link value of a board, on the same scale as evalBoardFull's
+// tail term: a group of size 2-3 resting directly on a different group is
+// a cascade link (full credit for a 3-group, partial for a 2-group).
+// Used by evalBoardFull (current board) and by the ama §3.6 remain term
+// (the board a trigger leaves behind).
+function tailLinkValue(board) {
+  const groups = findGroups(board, 2);
+  const cellGroup = new Int16Array(160).fill(-1);
+  groups.forEach((g, gi) => { for (const c of g.cells) cellGroup[c] = gi; });
+  let links3 = 0;
+  let links2 = 0;
+  groups.forEach((g, gi) => {
+    if (g.cells.length < 2 || g.cells.length > 3) return;
+    let supported = false;
+    for (const c of g.cells) {
+      if ((c >> 3) <= 1) continue;
+      const below = cellGroup[c - 8];
+      if (below >= 0 && below !== gi) { supported = true; break; }
+    }
+    if (supported) {
+      if (g.cells.length === 3) links3++;
+      else links2++;
+    }
+  });
+  return links3 * (TUNE.tailW != null ? TUNE.tailW : 120) + links2 * 40;
+}
+
+// ama's get_chi: room to stretch a chain tail beside the trigger
+// column — the number of consecutive columns on both sides whose
+// height is at or below the trigger column's height (measured on the
+// board with the trigger puyo placed, before resolution).
+function chiRoom(boardWithTrigger, trigCol) {
+  const h = heightsOf(boardWithTrigger);
+  const th = h[trigCol];
+  let chi = 0;
+  for (let x = trigCol - 1; x >= 1; x--) { if (h[x] <= th) chi++; else break; }
+  for (let x = trigCol + 1; x <= 6; x++) { if (h[x] <= th) chi++; else break; }
+  return chi;
+}
+
 // Real chain potential: the largest real (threshold-4) chain that a single
 // dropped puyo can set off, over all (column, color) drops. A drop can only
 // start a chain if the group it completes through its resting cell reaches
 // >= 4, so full resolves are run only for drops passing that local test.
-// Returns {pot, erased} (erased = puyo erased by the best trigger).
+// Returns {pot, erased, remainTail, chi} — erased = puyo erased by the
+// best trigger; remainTail / chi describe that trigger's aftermath
+// (ama §3.6): the chain-tail link value of the post-resolve board and
+// the tail-extension room beside the trigger column.
 function potential1(board, chainTable) {
+  // Out of work, potential is unaffordable: report none.
+  if (WORK_LEFT <= 0) {
+    return { pot: 0, erased: 0, remainTail: 0, chi: 0 };
+  }
   const groups = findGroups(board, 1);
   const sizeOf = new Int32Array(160);
   const idOf = new Int32Array(160).fill(-1);
@@ -563,6 +708,8 @@ function potential1(board, chainTable) {
   const h = heightsOf(board);
   let best = 0;
   let bestErased = 0;
+  let bestRemainTail = 0;
+  let bestChi = 0;
   let tried = 0;
   for (let x = 1; x <= 6; x++) {
     if (h[x] >= 19) continue;
@@ -587,11 +734,27 @@ function potential1(board, chainTable) {
         }
       }
       if (total < 4) continue;
-      if (++tried > 16) return { pot: best, erased: bestErased }; // pathological-board cap
+      if (++tried > 16) return { pot: best, erased: bestErased, remainTail: bestRemainTail, chi: bestChi }; // pathological-board cap
+      // Work bail: a single trigger resolve on a chain-ready board can
+      // cost tens of ms; charge it up front and stop starting new ones
+      // when the work budget is spent, keeping the best found so far.
+      if (WORK_LEFT <= 0) {
+        return { pot: best, erased: bestErased, remainTail: bestRemainTail, chi: bestChi };
+      }
+      if (WORK_LEFT !== Infinity) WORK_LEFT -= COST_POT_RESOLVE;
       const nb = board.slice();
       nb[rest] = color;
       const res = resolve(nb, chainTable, 4);
-      if (res.chains > best) { best = res.chains; bestErased = res.erasedTotal; }
+      if (res.chains > best) {
+        best = res.chains;
+        bestErased = res.erasedTotal;
+        // ama §3.6: score what the trigger leaves behind, not just the
+        // chain itself — remain-field links (the seed of the next
+        // chain) and the room beside the trigger to grow a tail.
+        // Computed only on improvement, so the extra passes stay rare.
+        bestRemainTail = tailLinkValue(res.board);
+        bestChi = chiRoom(nb, x);
+      }
       // NOTE: a 2-puyo (pair) trigger variant was tried and measured
       // WORSE (reach10 4/8 -> 1/8 over matched seeds): crediting every
       // board with its perfect-pair potential overvalues structures
@@ -600,7 +763,60 @@ function potential1(board, chainTable) {
       // pair-trigger case (the GTR) specifically instead.
     }
   }
-  return { pot: best, erased: bestErased };
+  return { pot: best, erased: bestErased, remainTail: bestRemainTail, chi: bestChi };
+}
+
+// Bounded multi-drop quiescence (ama §3.1): what chain can a few
+// perfect puyos trigger, if they may only COMPLETE AN EXISTING GROUP
+// through the top cell of one of its columns? Groups of size 3 need
+// 1 drop, size 2 need 2 (drop cap 2). The key puyos spent are charged
+// against the credited chain (eff = chains - drops * keyCost), and
+// completions are ranked by eff, then by the remain field's tail
+// links. This is deliberately NOT the removed pair-trigger potential:
+// that credited any board with the best chain any arbitrary pair
+// dropped anywhere could start — no anchoring to existing structure,
+// no cost for the puyos consumed.
+// Returns {chains, drops, eff, remainTail} (zeros when nothing fires).
+function potential2(board, chainTable) {
+  const zero = { chains: 0, drops: 0, eff: 0, remainTail: 0 };
+  if (WORK_LEFT <= 0) return zero;
+  const keyCost = TUNE.pot2KeyCost != null ? TUNE.pot2KeyCost : 0.5;
+  const groups = findGroups(board, 2);
+  const h = heightsOf(board);
+  let best = zero;
+  let tried = 0;
+  for (const g of groups) {
+    if (g.cells.length !== 2 && g.cells.length !== 3) continue;
+    const need = 4 - g.cells.length;
+    // Candidate columns: columns where this group's own cell is the
+    // column top — only there does a dropped puyo land directly on
+    // the group and complete it through its top cell.
+    const cols = new Set();
+    for (const c of g.cells) {
+      const x = c & 7;
+      if (h[x] === (c >> 3)) cols.add(x);
+    }
+    for (const x of cols) {
+      if (h[x] + need > 19) continue;
+      if (++tried > 12) return best; // bounded, like potential1's cap
+      // Work bail, charged like potential1's resolves: pot2 draws
+      // from the same plan-wide pool (no sub-budget of its own), so
+      // this check + charge is all that keeps its spend inside the
+      // total.
+      if (WORK_LEFT <= 0) return best;
+      if (WORK_LEFT !== Infinity) WORK_LEFT -= COST_POT2_RESOLVE;
+      const nb = board.slice();
+      for (let i = 1; i <= need; i++) nb[(h[x] + i) * 8 + x] = g.color;
+      const res = resolve(nb, chainTable, 4);
+      if (res.chains <= 0) continue;
+      const eff = res.chains - need * keyCost;
+      const rt = tailLinkValue(res.board);
+      if (eff > best.eff || (eff === best.eff && rt > best.remainTail)) {
+        best = { chains: res.chains, drops: need, eff, remainTail: rt };
+      }
+    }
+  }
+  return best;
 }
 
 // Static board evaluation (higher = better). Mirrors the v2/v3 evaluation
@@ -608,6 +824,21 @@ function potential1(board, chainTable) {
 // threshold-3 virtual-chain potential used by v3.
 // Returns {value, vc} so callers can reuse the virtual-chain count.
 function evalBoardFull(board, chainTable) {
+  let cacheKey = null;
+  if (EVAL_CACHE) {
+    cacheKey = boardSig(board);
+    const hit = EVAL_CACHE.get(cacheKey);
+    if (hit) return hit;
+  }
+  const out = evalBoardFullUncached(board, chainTable);
+  if (EVAL_CACHE) EVAL_CACHE.set(cacheKey, out);
+  return out;
+}
+
+function evalBoardFullUncached(board, chainTable) {
+  // Per-computation work charge. Charged here, not in the caching
+  // wrapper: a cache hit reuses an already-paid result and is free.
+  if (WORK_LEFT !== Infinity) WORK_LEFT -= COST_EVAL;
   if (isDead(board)) return { value: DEATH_VALUE, vc: 0, pot: 0, spawnH: 19 };
   const h = heightsOf(board);
   let v = 0;
@@ -622,10 +853,40 @@ function evalBoardFull(board, chainTable) {
   // (chain-bonus table grows steeply), so potential above 7 compounds.
   if (pot > 7) v += (pot - 7) * (pot - 7) * (TUNE.potConvexW != null ? TUNE.potConvexW : 120) * (spawnH >= 10 ? 0.4 : 1);
   v += potInfo.erased * (TUNE.potErasedW != null ? TUNE.potErasedW : 6);
-  const vcRes = resolve(board, chainTable, 3);
-  const vc = vcRes.chains;
+  // ama §3.6 (v5 item 1): the best trigger's aftermath — remain-field
+  // tail links (seed of the next chain; in Fever, of the next seed
+  // level) and the tail-extension room beside the trigger column.
+  // Both reuse work potential1 already paid for. Small shaping
+  // weights; TUNE.remainTailW / TUNE.chiW = 0 disables for A/B.
+  v += potInfo.remainTail * (TUNE.remainTailW != null ? TUNE.remainTailW : 0.25);
+  v += potInfo.chi * (TUNE.chiW != null ? TUNE.chiW : 12);
+  // ama §3.1 (v5 item 2): bounded multi-drop quiescence. Only the
+  // excess over potential1 is credited, at potential1's rate, and
+  // potential2's eff already charges the key puyos consumed — so a
+  // board is never credited twice for the same chain, and a 2-drop
+  // completion must clear a higher bar than a ready trigger.
+  if (pot2Enabled()) {
+    const p2 = potential2(board, chainTable);
+    if (p2.eff > pot) {
+      v += (p2.eff - pot) * (TUNE.potW != null ? TUNE.potW : 650) * (spawnH >= 10 ? 0.4 : 1) * (TUNE.pot2W != null ? TUNE.pot2W : 1);
+      v += p2.remainTail * (TUNE.remainTailW != null ? TUNE.remainTailW : 0.25) * 0.5;
+    }
+  }
+  // Out of work, skip the threshold-3 virtual resolve — on
+  // chain-ready boards it is the most expensive single eval term — and
+  // let the real potential stand in for the vc slot.
+  let vc;
+  let vcErased = 0;
+  if (WORK_LEFT <= 0) {
+    vc = pot;
+  } else {
+    if (WORK_LEFT !== Infinity) WORK_LEFT -= COST_VC_RESOLVE;
+    const vcRes = resolve(board, chainTable, 3);
+    vc = vcRes.chains;
+    vcErased = vcRes.erasedTotal;
+  }
   v += vc * (TUNE.vcW != null ? TUNE.vcW : 150) * (spawnH >= 9 ? 0.35 : 1);
-  v += vcRes.erasedTotal * (TUNE.erasedW != null ? TUNE.erasedW : 4); // bigger linked structure = more real potential
+  v += vcErased * (TUNE.erasedW != null ? TUNE.erasedW : 4); // bigger linked structure = more real potential
   if (spawnH >= 10) v -= (spawnH - 9) * 150; // choke-zone pressure
   // connectivity + group inventory (single pass over groups of size >= 2)
   const groups = findGroups(board, 2);
@@ -740,7 +1001,7 @@ function spawnHeightOf(board) {
 //       - max(0, avgH - 8) * 3     overall fullness eats leeway
 //       x 0.4 if any column already reaches row 12
 // clamped to [0, 20]. The firepower margin is applied on top of this in
-// normalRootValue: the post-drop safety check uses the margined amount.
+// normalRootValue: the post-drop safety check uses the rate-projected amount.
 function absorbCap(board) {
   const capMax = TUNE.absorbCapMax != null ? TUNE.absorbCapMax : 20;
   const h = heightsOf(board);
@@ -763,11 +1024,20 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
   const gen = Math.floor(res.score / rate);
   let v = 0;
   let board = res.board;
-  // Firepower safety margin: the opponent's real attack may exceed the
-  // visible estimate, so absorb safety is judged against the margined
-  // amount — the AI never cuts the absorb/offset decision exactly even.
-  const margin = TUNE.ojamaMargin != null ? TUNE.ojamaMargin : 0.25;
-  const incomingEff = Math.ceil(incoming * (1 + margin));
+  // Firepower margin, rate-based (Hakuho's mechanism): the margin is
+  // not a markup — the ojama rate only decreases as a match
+  // progresses, so an attack that lands later converts the same
+  // score at a lower rate and generates MORE ojama. `incoming` is
+  // the count the opponent's score implies at the CURRENT rate;
+  // incomingEff re-converts that implied score (incoming × current
+  // rate) at the projected rate planFromState stored on st (rateAt
+  // at elapsed + horizon). On the rate table's initial plateau —
+  // and for direct calls carrying no projection — the projected
+  // rate equals the current one and incomingEff = incoming: this
+  // mechanism genuinely yields no margin there, and the margin
+  // shrinks again once the rate bottoms out at 1.
+  const projRate = st.rateProj != null && st.rateProj >= 1 ? st.rateProj : rate;
+  const incomingEff = Math.ceil(incoming * rate / projRate);
   if (res.chains > 0) {
     v += res.chains * res.chains * 60 + gen * 5 + res.erasedOjama * 9;
     if (res.allClear) v += 4000 + 300; // + fever-time stock (+5s) small value
@@ -868,19 +1138,159 @@ function feverRootValue(res, st, rate, incoming) {
   return { value: v, board };
 }
 
+// ------------------------------------------------- expected-value futures
+// ama §3.2 (v5 item 3), reduced form. ama extends an exhausted queue
+// with predetermined futures and picks the root by summed best-chain
+// score across them. Here the visible queue (<= 8 pieces) is what the
+// main beam searches; the EV pass then continues only the TOP roots'
+// best lines with a few sampled futures, and mixes the averaged
+// future rank into the root choice. Futures are drawn from the
+// character's tsuno distribution as realised in the visible queue:
+// shapes (colour-slot patterns + axis) are resampled from the queue's
+// own pieces and re-coloured at random — the bridge exposes no
+// pattern table, and the queue is itself drawn from the character's
+// table, 3-puyo splits / 3-same / dekapuyo included. Per ama's own
+// caution, invented same-colour pairs are excluded (a two-slot shape
+// never receives c1 == c2), which would inflate expected chains;
+// genuinely one-slot shapes (3-same, deka) keep their form.
+function mulberry32(seed) {
+  return function () {
+    seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function hashState(board, queue) {
+  let hh = 2166136261 >>> 0;
+  for (let i = 0; i < 160; i++) { hh ^= board[i]; hh = Math.imul(hh, 16777619); }
+  for (const p of queue) {
+    const s = p.code + p.axis;
+    for (let i = 0; i < s.length; i++) { hh ^= s.charCodeAt(i); hh = Math.imul(hh, 16777619); }
+  }
+  return hh >>> 0;
+}
+
+function sampleFutures(queue, count, rng) {
+  const shapes = queue.map(p => {
+    let pat = '';
+    const slotOf = new Map();
+    for (const ch of p.code) {
+      const dgt = ch.charCodeAt(0) - 48;
+      if (!(dgt > 0)) { pat += '0'; continue; }
+      if (!slotOf.has(dgt)) slotOf.set(dgt, slotOf.size + 1);
+      pat += String(slotOf.get(dgt));
+    }
+    return { pat, axis: p.axis };
+  });
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    const s = shapes[Math.floor(rng() * shapes.length)];
+    const c1 = 2 + Math.floor(rng() * 4);
+    let c2 = 2 + Math.floor(rng() * 4);
+    if (s.pat.indexOf('2') >= 0 && c1 === c2) c2 = 2 + ((c2 - 1) % 4); // != c2, stays in 2..5
+    let code = '';
+    for (const ch of s.pat) code += ch === '1' ? String(c1) : ch === '2' ? String(c2) : '0';
+    out.push({ code, axis: s.axis });
+  }
+  return out;
+}
+
+// Continue one root's best line over sampled future pieces with a
+// narrow beam; returns the best rank reached (never below the seed
+// state's own rank, so an aborted/empty extension is neutral).
+// Runs inside planFromState's work budget: its expansions and evals
+// are charged to WORK_LEFT exactly like the main beam's, and it
+// stops at the same exhaustion / runaway-guard conditions.
+function extendLine(seed, pieces, chainTable, rate, fever, req, quiet) {
+  let beam = [seed];
+  let expansions = 0;
+  for (let depth = 0; depth < pieces.length; depth++) {
+    const piece = pieces[depth];
+    const discount = Math.pow(0.85, MAX_PIECES + depth);
+    const nextMap = new Map();
+    let aborted = false;
+    for (const s of beam) {
+      if (isDead(s.board)) continue; // v7 fix 1: dead boards are terminal — never expanded
+      for (const pl of placements(s.board, piece)) {
+        expansions++;
+        WORK_LEFT -= COST_EXPANSION;
+        if ((expansions & 15) === 0 && (WORK_LEFT <= 0 || Date.now() > WALL_DEADLINE)) { aborted = true; break; }
+        const res = resolve(pl.placed, chainTable, 4);
+        const acc = s.acc + fireGeneric(res, rate, fever, req, s.pot, quiet, s.spawnH) * discount;
+        const sig = boardSig(res.board);
+        const prev = nextMap.get(sig);
+        if (!prev || acc > prev.acc) nextMap.set(sig, { board: res.board, acc, pot: 0, spawnH: 0, rank: -Infinity });
+      }
+      if (aborted) break;
+    }
+    if (nextMap.size === 0) break;
+    const arr = Array.from(nextMap.values());
+    for (const s of arr) {
+      const ev = evalBoardFull(s.board, chainTable);
+      s.pot = ev.pot;
+      s.spawnH = ev.spawnH;
+      s.rank = s.acc + ev.value;
+    }
+    arr.sort((a, z) => z.rank - a.rank);
+    beam = arr.slice(0, TUNE.evBeamW != null ? TUNE.evBeamW : 8);
+    if (aborted) break;
+  }
+  let best = seed.rank;
+  for (const s of beam) if (s.rank > best) best = s.rank;
+  return best;
+}
+
 // ------------------------------------------------------------------ search
 // st: {board, queue, fever, gauge, remain, req, seed, keep, myWarn, oppWarn,
 //      layer1, layer2, bonusN, bonusF, rates, elapsed, oppGauge, oppFever,
-//      budgetMs?}
+//      budgetMs?, workUnits?}
 function planFromState(st) {
   const chainTable = decodeBonus(st.fever ? st.bonusF : st.bonusN, st.fever);
   const rates = parseInts(st.rates);
   const rate = rateAt(rates, st.elapsed || 0);
+  // Projected rate for the firepower margin (see normalRootValue):
+  // the opponent's attack lands later than the current estimate, at
+  // a lower rate. The exact landing moment is not in the state, so
+  // the projection horizon is one attack cycle (TUNE.marginHorizonSec,
+  // default 20s) — an approximation, but it follows the real rate
+  // curve instead of a flat markup.
+  const horizonSec = TUNE.marginHorizonSec != null ? TUNE.marginHorizonSec : 20;
+  st.rateProj = rateAt(rates, (st.elapsed || 0) + horizonSec);
   const incoming = Math.min(30, Math.max(0, (st.oppWarn || 0) - (st.myWarn || 0) - (st.keep || 0)));
   const queue = st.queue || [];
   if (!queue.length || !st.board) return null;
-  const budget = st.budgetMs != null ? st.budgetMs : (TUNE.budgetMs != null ? TUNE.budgetMs : PLAN_BUDGET_MS);
+  const budgetMs = st.budgetMs != null ? st.budgetMs : (TUNE.budgetMs != null ? TUNE.budgetMs : PLAN_BUDGET_MS);
   const t0 = Date.now();
+  // Work-unit budget (merged from v4w): the ms figure only calibrates
+  // how many work units this plan may spend; the search stops on
+  // units, not on the clock, so contention cannot eat the search
+  // itself. The wall clock survives only as a runaway guard
+  // (WALL_CAP_MS / TUNE.wallCapMs).
+  const workBudget = st.workUnits != null ? st.workUnits
+    : (TUNE.workUnits != null ? TUNE.workUnits : Math.round(budgetMs * WORK_PER_MS));
+  WORK_LEFT = workBudget;
+  WALL_DEADLINE = t0 + (TUNE.wallCapMs != null ? TUNE.wallCapMs : WALL_CAP_MS);
+  EVAL_CACHE = new Map();
+  // When the EV pass is on, the main beam stops early so the futures
+  // pass has work left inside the same total budget. The reserve is
+  // converted from its ms denomination (TUNE.evReserveMs, default
+  // 35 ms) at the same WORK_PER_MS rate as the total: the split is a
+  // WORK-UNIT split, not a wall-clock sub-deadline. The main phase
+  // ends when WORK_LEFT reaches mainFloor (= the reserve); the EV
+  // pass then spends from that remainder under the same counter, its
+  // expansions/evals charged exactly like the beam's. Nothing in the
+  // EV path consults the clock except the shared WALL_DEADLINE
+  // runaway guard, so enabling EV does not reintroduce a wall-clock
+  // operative budget.
+  // The EV pass is a build-phase tool: normal mode only (Fever root
+  // logic is time-critical and its horizon is the seed, not the
+  // foundation).
+  const evOn = evEnabled() && !st.fever && queue.length >= 2;
+  const evReserveUnits = evOn ? Math.round((TUNE.evReserveMs != null ? TUNE.evReserveMs : 35) * WORK_PER_MS) : 0;
+  const mainSpend = Math.max(Math.round(40 * WORK_PER_MS), workBudget - evReserveUnits);
+  const mainFloor = Math.max(0, workBudget - mainSpend);
 
   // Root expansion with full context evaluation. Each state carries its
   // rank (acc + static eval) and real chain potential, computed once.
@@ -895,6 +1305,7 @@ function planFromState(st) {
       px: pl.px, d: pl.d, res,
       acc: ctx.value,
       board: ctx.board,
+      dead: isDead(ctx.board),
       key: pl.px + ',' + pl.d,
       rank: ctx.value + ev.value,
       vc: ev.vc,
@@ -902,10 +1313,19 @@ function planFromState(st) {
       spawnH: ev.spawnH,
     });
   }
-  if (!roots.length) return null;
+  if (!roots.length) { WORK_LEFT = Infinity; WALL_DEADLINE = Infinity; EVAL_CACHE = null; return null; }
 
+  // v7 fix 1 (death terminal propagation): a root whose resulting
+  // board is dead is pinned to DEATH_VALUE here, and the beam update
+  // below never raises a dead root's entry — pre-fix, descendants of
+  // a dead board could resurrect deeper in the beam and that value
+  // was recorded under the dead root's key.
+  const deadRoots = new Set();
   const bestByRoot = new Map();
-  for (const r of roots) bestByRoot.set(r.key, r.rank);
+  for (const r of roots) {
+    if (r.dead) { deadRoots.add(r.key); bestByRoot.set(r.key, DEATH_VALUE); }
+    else bestByRoot.set(r.key, r.rank);
+  }
   let lastDepthBest = new Map();
   const quiet = !st.fever && incoming === 0;
 
@@ -914,15 +1334,23 @@ function planFromState(st) {
   const maxDepth = Math.min(queue.length, MAX_PIECES);
   let expansions = 0;
   for (let depth = 1; depth < maxDepth; depth++) {
-    if (Date.now() - t0 > budget) break;
+    if (WORK_LEFT <= mainFloor || Date.now() > WALL_DEADLINE) break;
     const piece = queue[depth];
     const discount = Math.pow(0.85, depth);
     const nextMap = new Map(); // board signature -> state (best acc kept)
     let aborted = false;
     for (const s of beam) {
+      if (isDead(s.board)) continue; // v7 fix 1: dead boards are terminal — never expanded
       for (const pl of placements(s.board, piece)) {
         expansions++;
-        if ((expansions & 127) === 0 && Date.now() - t0 > budget) { aborted = true; break; }
+        WORK_LEFT -= COST_EXPANSION;
+        // Per-expansion cost varies ~100x with how much the placed
+        // board cascades; the work counter is charged per expansion,
+        // so exhaustion is detected exactly — this check runs every
+        // 16 to also poll the runaway wall-clock guard, and to stop
+        // the main phase at mainFloor (the EV reserve; 0 when EV is
+        // off, i.e. plain exhaustion).
+        if ((expansions & 15) === 0 && (WORK_LEFT <= mainFloor || Date.now() > WALL_DEADLINE)) { aborted = true; break; }
         const res = resolve(pl.placed, chainTable, 4);
         const acc = s.acc + fireGeneric(res, rate, st.fever, st.req, s.pot, quiet, s.spawnH) * discount;
         let sig = '';
@@ -947,11 +1375,15 @@ function planFromState(st) {
       s.pot = ev.pot;
       s.spawnH = ev.spawnH;
       s.rank = s.acc + ev.value;
-      if ((++n & 127) === 0 && Date.now() - t0 > budget) { aborted = true; break; }
+      // Evals are the other high-variance unit (a chain-ready board's
+      // eval can cost 100x a quiet board's): each one already charged
+      // its work in evalBoardFull; poll exhaustion every 4.
+      if ((++n & 3) === 0 && (WORK_LEFT <= mainFloor || Date.now() > WALL_DEADLINE)) { aborted = true; break; }
     }
     arr.sort((a, z) => (z.rank || -Infinity) - (a.rank || -Infinity));
     beam = arr.slice(0, TUNE.beamW != null ? TUNE.beamW : BEAM_WIDTH);
     for (const s of beam) {
+      if (deadRoots.has(s.rootKey)) continue; // v7 fix 1: dead roots stay pinned to DEATH_VALUE
       if (s.rank > (bestByRoot.get(s.rootKey) || -Infinity)) bestByRoot.set(s.rootKey, s.rank);
     }
     // Snapshot this depth's per-root best: the final root choice is made
@@ -979,15 +1411,63 @@ function planFromState(st) {
     if (val == null) val = bestByRoot.get(r.key);
     if (val > bestVal) { bestVal = val; bestKey = r; }
   }
-  if (!bestKey) return null;
-  return {
+  // EV pass (v5 item 3): re-rank the top roots by mixing in the
+  // average rank their best lines reach over sampled futures. Only
+  // top roots are re-scored, on the same value scale (a convex mix),
+  // so a root outside the top set can never be promoted by futures
+  // alone, and an aborted pass leaves the visible-queue choice
+  // untouched.
+  if (evOn && bestKey && WORK_LEFT > 0) {
+    const valOf = r => {
+      let v = lastDepthBest.get(r.key);
+      if (v == null) v = bestByRoot.get(r.key);
+      return v;
+    };
+    const ranked = roots.slice().sort((a, z) => valOf(z) - valOf(a));
+    const topK = ranked.slice(0, Math.min(TUNE.evRoots != null ? TUNE.evRoots : 2, ranked.length));
+    const seedOf = new Map();
+    for (const s of beam) {
+      const cur = seedOf.get(s.rootKey);
+      if (!cur || s.rank > cur.rank) seedOf.set(s.rootKey, s);
+    }
+    for (const r of topK) {
+      if (!seedOf.has(r.key)) {
+        seedOf.set(r.key, { board: r.board, acc: r.acc, rank: r.rank, pot: r.pot, spawnH: r.spawnH });
+      }
+    }
+    const rng = mulberry32(hashState(st.board, queue));
+    const nFut = TUNE.evFutures != null ? TUNE.evFutures : 2;
+    const nExtra = TUNE.evExtra != null ? TUNE.evExtra : 3;
+    const futureAvg = new Map();
+    for (let f = 0; f < nFut; f++) {
+      if (WORK_LEFT <= 0) break;
+      const fut = sampleFutures(queue, nExtra, rng);
+      for (const r of topK) {
+        const v = extendLine(seedOf.get(r.key), fut, chainTable, rate, st.fever, st.req, quiet);
+        futureAvg.set(r.key, (futureAvg.get(r.key) || 0) + v / nFut);
+      }
+    }
+    const lam = TUNE.evLambda != null ? TUNE.evLambda : 0.4;
+    for (const r of topK) {
+      if (!futureAvg.has(r.key)) continue;
+      const combined = (1 - lam) * valOf(r) + lam * futureAvg.get(r.key);
+      if (combined > bestVal) { bestVal = combined; bestKey = r; }
+    }
+  }
+  if (!bestKey) { WORK_LEFT = Infinity; WALL_DEADLINE = Infinity; EVAL_CACHE = null; return null; }
+  const out = {
     x: bestKey.px,
     d: bestKey.d,
     value: bestVal,
     chains: bestKey.res.chains,
     score: bestKey.res.score,
     elapsedMs: Date.now() - t0,
+    unitsUsed: workBudget - WORK_LEFT,
   };
+  WORK_LEFT = Infinity;
+  WALL_DEADLINE = Infinity;
+  EVAL_CACHE = null;
+  return out;
 }
 
 // ------------------------------------------------------------- state intake
@@ -1047,6 +1527,8 @@ function planFromArgs(args) {
   try {
     r = planFromState(st);
   } catch (e) {
+    WORK_LEFT = Infinity; WALL_DEADLINE = Infinity; // never leak stale budget state into later calls
+    EVAL_CACHE = null;
     r = null;
   }
   if (!r) {
@@ -1111,7 +1593,7 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     parseBoard, parseInts, parseQueue, decodeBonus, rateAt,
     heightsOf, isDead, findGroups, resolve, pieceCells, applyCells,
-    placements, humanReachable, dropOjama, virtualChains, potential1, gtrScore, evalBoard, evalBoardFull, fireGeneric,
+    placements, humanReachable, dropOjama, virtualChains, potential1, potential2, tailLinkValue, gtrScore, evalBoard, evalBoardFull, fireGeneric,
     normalRootValue, feverRootValue, absorbCap, planFromState, stateFromArgs,
     planFromArgs, SHAPES, AXIS_INDEX, groupBonus, colorBonus,
     PLAN_BUDGET_MS, BEAM_WIDTH, MAX_PIECES,
