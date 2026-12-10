@@ -408,7 +408,15 @@ function applyCells(board, cells, preH) {
 }
 
 // All distinct placements of a piece on a board:
-// [{px, d, cells, placed}] with duplicate resulting cell-sets removed.
+// [{px, d, cells, placed}] with duplicate landed boards removed.
+// Dedup runs AFTER the reachability check and keys on the landed
+// cells (column, rank within the column, colour) — the dy offsets
+// themselves do not matter, since applyCells stacks cells
+// consecutively. Keying on dy instead returned the same landed
+// board twice for 3-same pieces (wasted search budget), and dedup
+// before reachability dropped legal same-colour-pair moves whose
+// first-found (px, d) snagged while another (px, d) landing on the
+// same cells was reachable (special-tsuno audit, 2026-12-10).
 function placements(board, piece) {
   const out = [];
   const seen = new Set();
@@ -417,12 +425,22 @@ function placements(board, piece) {
     for (let d = 0; d < 4; d++) {
       const cells = pieceCells(piece.code, piece.axis, px, d);
       if (!cells) continue;
-      const sig = cells.map(c => c.col + ':' + c.dy + ':' + c.color).sort().join('|');
-      if (seen.has(sig)) continue;
-      seen.add(sig);
       const placed = applyCells(board, cells, h);
       if (!placed) continue;
       if (!humanReachable(board, cells, px, h)) continue;
+      const byCol = new Map();
+      for (const c of cells) {
+        if (!byCol.has(c.col)) byCol.set(c.col, []);
+        byCol.get(c.col).push(c);
+      }
+      const parts = [];
+      for (const [col, list] of byCol) {
+        list.sort((a, z) => a.dy - z.dy);
+        for (let i = 0; i < list.length; i++) parts.push(col + ':' + i + ':' + list[i].color);
+      }
+      const sig = parts.sort().join('|');
+      if (seen.has(sig)) continue;
+      seen.add(sig);
       out.push({ px, d, cells, placed });
     }
   }
@@ -942,14 +960,14 @@ function evalBoardFullUncached(board, chainTable) {
   for (let x = 1; x <= 5; x++) v -= Math.abs(h[x] - h[x + 1]) * 3;
   for (const x of [3, 4]) if (h[x] > 8) v -= (h[x] - 8) * 16;
   if (maxH > 10) v -= (maxH - 10) * 22;
-  // ojama on board
+  // Fallen ojama carries no penalty of its own (Hakuho, 2026-12-10:
+  // leeway evaluation applies only to warning/incoming ojama). It still
+  // counts toward column height above. Only the diggable bonus remains:
+  // ojama adjacent to a group of >= 3 is one clear away from being swept.
   for (let y = 1; y <= 19; y++) {
     for (let x = 1; x <= 6; x++) {
       const idx = y * 8 + x;
       if (board[idx] !== OJAMA) continue;
-      v -= 7;
-      if (x === 3 || x === 4) v -= 4;
-      // diggable: adjacent to a group of >= 3
       let dig = false;
       if (x > 1 && bigGroupCells.has(idx - 1)) dig = true;
       if (x < 6 && bigGroupCells.has(idx + 1)) dig = true;
@@ -965,6 +983,30 @@ function evalBoard(board, chainTable) {
   return evalBoardFull(board, chainTable).value;
 }
 
+// All-clear aiming (Hakuho, 2026-12-10): value fires by how close
+// they leave the board to empty, in normal state too and more
+// strongly in fever (fever all-clear also adds seconds and raises
+// the seed requirement by +2, so it is worth somewhat more there).
+// Actual all-clear: 4000 normal / 6000 fever (a bit stronger, not
+// an order of magnitude). Near-clear shaping: remaining cells r in
+// 1..16 after the fire earn (16 - r) * 90 normal (max 1350 at r=1,
+// about two chains of potential at 650/chain) or (16 - r) * 140 in
+// fever (max 2100). In fever the
+// shaping is gated on meeting the seed requirement (all-clear
+// itself counts as success), so it never rewards seed waste.
+function allClearAimValue(res, fever, req) {
+  if (res.chains <= 0) return 0;
+  if (fever && !res.allClear && req != null && res.chains < req) return 0;
+  if (res.allClear) return fever ? 6000 : 4000;
+  let r = 0;
+  for (let y = 1; y <= 19; y++) {
+    for (let x = 1; x <= 6; x++) if (res.board[y * 8 + x] !== 0) r++;
+  }
+  if (r > 16) return 0;
+  if (r === 0) return fever ? 6000 : 4000; // empty board is an all-clear even if the flag was not set
+  return (16 - r) * (fever ? 140 : 90);
+}
+
 // Generic (non-root) fire value used inside the beam. parentPot is the
 // real chain potential of the board the piece was placed on: firing
 // far below the built potential wastes the build (same discipline as
@@ -973,7 +1015,7 @@ function fireGeneric(res, rate, fever, req, parentPot, quiet, parentSpawnH) {
   if (res.chains <= 0) return 0;
   const gen = Math.floor(res.score / rate);
   let v = res.chains * res.chains * 60 + gen * 5 + res.erasedOjama * 9;
-  if (res.allClear) v += 4000;
+  v += allClearAimValue(res, fever, req);
   if (fever && !res.allClear && res.chains < req) v -= 3000 + (req - res.chains) * 2500; // graded seed waste
   if (!fever && parentPot != null) {
     if (res.chains < parentPot) v -= (parentPot - res.chains) * 800;
@@ -1040,7 +1082,8 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
   const incomingEff = Math.ceil(incoming * rate / projRate);
   if (res.chains > 0) {
     v += res.chains * res.chains * 60 + gen * 5 + res.erasedOjama * 9;
-    if (res.allClear) v += 4000 + 300; // + fever-time stock (+5s) small value
+    v += allClearAimValue(res, false, null);
+    if (res.allClear) v += 300; // + fever-time stock (+5s) small value
     if (incoming > 0) {
       if (gen >= incoming) {
         // Full offset — good, but weighed rather than automatic: it is
@@ -1115,6 +1158,7 @@ function feverRootValue(res, st, rate, incoming) {
       let tg = Math.min(Math.max(res.chains - 2, 0), 15) / 13 * 6.5;
       if (res.allClear) tg += 5;
       v += 50000 + tg * 60;
+      v += allClearAimValue(res, true, st.req); // fever all-clear / near-clear aiming
       if (!res.allClear && res.chains > st.req) v -= (res.chains - st.req) * 300;
     } else if (incoming > 0) {
       // Fever-side danger: clearing at all prevents the drop — defense
