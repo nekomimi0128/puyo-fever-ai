@@ -1171,14 +1171,33 @@ function tornPenalty(pl) {
 // all-clear or near-all-clear (<=6 cells left: on the way to an
 // all-clear), ojama-erasing fires (digging out), and emergency
 // fires with the choke columns already at height >= 9.
-function wasteFirePenalty(res, quiet, parentSpawnH, oppDying) {
+// Emergency-dig factor (v10c, Hakuho 2026-12-11): a single clear is
+// only excused when the board is bad on ALL axes at once — choke
+// columns high AND no placement room (high average / almost no low
+// column to build on) AND little real fire potential to protect.
+// Height alone no longer exempts: with room or a live chain build,
+// digging with a 1-chain is still waste. Returns 1 (full exemption),
+// 0.5 (half penalty) or 0.
+function emergencyDigFactor(parentBoard, parentSpawnH, parentPot) {
+  if (!parentBoard || parentSpawnH == null) return 0;
+  const h = heightsOf(parentBoard);
+  let total = 0, lowCols = 0;
+  for (let x = 1; x <= 6; x++) { total += h[x]; if (h[x] <= 7) lowCols++; }
+  const avgH = total / 6;
+  const roomless = avgH >= 7.5 || lowCols <= 1;
+  const lowPot = parentPot != null && parentPot <= 2;
+  const midPot = parentPot != null && parentPot <= 3;
+  if (parentSpawnH >= 9 && roomless && lowPot) return 1;
+  if (parentSpawnH >= 9 && roomless && midPot) return 0.5;
+  if (parentSpawnH >= 10 && roomless) return 0.5; // imminent choke: dig at half price
+  if (parentSpawnH === 8 && roomless && lowPot) return 0.5;
+  return 0;
+}
+
+function wasteFirePenalty(res, quiet, parentSpawnH, oppDying, parentBoard, parentPot) {
   if (oppDying) return 0; // finishing fire against a dying opponent (v10)
   if (!quiet || res.chains < 1 || res.chains > 2) return 0;
   if (res.allClear || res.erasedOjama > 0) return 0;
-  // Emergency exemption (widened v10b, Hakuho 2026-12-11): when own
-  // choke columns are near suffocation, fire single clears without
-  // hesitation — survival over structure.
-  if (parentSpawnH != null && parentSpawnH >= 9) return 0;
   let r = 0;
   for (let y = 1; y <= 19; y++) {
     for (let x = 1; x <= 6; x++) if (res.board[y * 8 + x] !== 0) r++;
@@ -1187,14 +1206,14 @@ function wasteFirePenalty(res, quiet, parentSpawnH, oppDying) {
   const base = res.chains === 1
     ? (TUNE.waste1 != null ? TUNE.waste1 : 3000)
     : (TUNE.waste2 != null ? TUNE.waste2 : 2200);
-  return parentSpawnH === 8 ? base * 0.5 : base;
+  return base * (1 - emergencyDigFactor(parentBoard, parentSpawnH, parentPot));
 }
 
 // Generic (non-root) fire value used inside the beam. parentPot is the
 // real chain potential of the board the piece was placed on: firing
 // far below the built potential wastes the build (same discipline as
 // the root rule), completing it is rewarded.
-function fireGeneric(res, rate, fever, req, parentPot, quiet, parentSpawnH, depth, oppEval) {
+function fireGeneric(res, rate, fever, req, parentPot, quiet, parentSpawnH, depth, oppEval, parentBoard) {
   if (res.chains <= 0) return 0;
   const gen = Math.floor(res.score / rate);
   let v = res.chains * res.chains * 60 + gen * 5 + res.erasedOjama * 9;
@@ -1210,7 +1229,7 @@ function fireGeneric(res, rate, fever, req, parentPot, quiet, parentSpawnH, dept
   if (quiet && res.chains < 10 && (parentSpawnH == null || parentSpawnH < 8)) {
     v -= (10 - res.chains) * 700;
   }
-  v -= wasteFirePenalty(res, quiet, parentSpawnH, !!(oppEval && oppEval.dying));
+  v -= wasteFirePenalty(res, quiet, parentSpawnH, !!(oppEval && oppEval.dying), parentBoard, parentPot);
   if (oppEval && oppEval.threat && res.chains >= 3 && gen >= 6) v += 400;
   if (oppEval && oppEval.dying && res.chains >= 1 && res.chains <= 2) {
     v += 1200; // finishing fire against a dying opponent
@@ -1327,7 +1346,7 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
         v -= (target - res.chains) * 450 * (sh >= 8 ? 0.15 : 1);
       }
       const opp = st.oppEval || null;
-      v -= wasteFirePenalty(res, true, sh, !!(opp && opp.dying));
+      v -= wasteFirePenalty(res, true, sh, !!(opp && opp.dying), st.board, pot);
       // v10 opponent reading (vs mode only; st.oppEval is null in
       // solo modes, so this whole block is inert there).
       if (opp && opp.dying && res.chains >= 1 && res.chains <= 2) {
@@ -1487,7 +1506,7 @@ function extendLine(seed, pieces, chainTable, rate, fever, req, quiet) {
         WORK_LEFT -= COST_EXPANSION;
         if ((expansions & 15) === 0 && (WORK_LEFT <= 0 || Date.now() > WALL_DEADLINE)) { aborted = true; break; }
         const res = resolve(pl.placed, chainTable, 4);
-        const acc = s.acc + fireGeneric(res, rate, fever, req, s.pot, quiet, s.spawnH, 99, null) * discount;
+        const acc = s.acc + fireGeneric(res, rate, fever, req, s.pot, quiet, s.spawnH, 99, null, s.board) * discount;
         const sig = boardSig(res.board);
         const prev = nextMap.get(sig);
         if (!prev || acc > prev.acc) nextMap.set(sig, { board: res.board, acc, pot: 0, spawnH: 0, rank: -Infinity });
@@ -1630,7 +1649,7 @@ function planFromState(st) {
         // off, i.e. plain exhaustion).
         if ((expansions & 15) === 0 && (WORK_LEFT <= mainFloor || Date.now() > WALL_DEADLINE)) { aborted = true; break; }
         const res = resolve(pl.placed, chainTable, 4);
-        const acc = s.acc + fireGeneric(res, rate, st.fever, st.req, s.pot, quiet, s.spawnH, depth, st.oppEval) * discount;
+        const acc = s.acc + fireGeneric(res, rate, st.fever, st.req, s.pot, quiet, s.spawnH, depth, st.oppEval, s.board) * discount;
         const sig = boardSig(res.board);
         const terminal = !!(st.fever && res.chains > 0 && (res.chains >= st.req || res.allClear));
         const mapKey = terminal ? sig + 'T' : sig;
@@ -1880,7 +1899,7 @@ if (typeof module !== 'undefined' && module.exports) {
     parseBoard, parseInts, parseQueue, decodeBonus, rateAt,
     heightsOf, isDead, findGroups, resolve, pieceCells, applyCells,
     placements, humanReachable, dropOjama, virtualChains, potential1, potential2, tailLinkValue, gtrScore, evalBoard, evalBoardFull, fireGeneric,
-    normalRootValue, feverRootValue, absorbCap, wasteFirePenalty, parseOppBoard, evalOpponent, oppEvalCached, isKillFire, tornPenalty, planFromState, stateFromArgs,
+    normalRootValue, feverRootValue, absorbCap, wasteFirePenalty, emergencyDigFactor, parseOppBoard, evalOpponent, oppEvalCached, isKillFire, tornPenalty, planFromState, stateFromArgs,
     planFromArgs, SHAPES, AXIS_INDEX, groupBonus, colorBonus,
     PLAN_BUDGET_MS, BEAM_WIDTH, MAX_PIECES,
   };
