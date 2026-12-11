@@ -25,6 +25,16 @@
  *     distribution as realised in this match), top roots only
  *     (ama §3.2, reduced form). TUNE-gated (TUNE.ev); default set
  *     by A/B / budget measurement.
+ * v9 = v8 + waste-fire discipline (Hakuho live verdict 2026-12-11:
+ * too many wasteful clears). In a quiet position (no warning ojama
+ * incoming, not fever) firing 1-2 chains earns an explicit penalty
+ * on top of the existing shaping, in both the beam (fireGeneric)
+ * and the root value. Exempt: all-clear / near-all-clear fires,
+ * fires that erase ojama (digging out), and emergency fires when
+ * the choke columns are already high. Offset fires are exempt by
+ * construction (quiet means nothing incoming). Fever seed fires
+ * are untouched. A finishing 2-chain against a dying opponent
+ * cannot be judged: the bridge does not pass the opponent board.
  * Fever's own verified score/bonus/rate tables are untouched.
  *
  * All heavy work (engine-faithful simulation + beam search + evaluation)
@@ -991,31 +1001,66 @@ function evalBoard(board, chainTable) {
 // an order of magnitude). Near-clear shaping: remaining cells r in
 // 1..16 after the fire earn (16 - r) * 90 normal (max 1350 at r=1,
 // about two chains of potential at 650/chain) or (16 - r) * 140 in
-// fever (max 2100). In fever the
-// shaping is gated on meeting the seed requirement (all-clear
-// itself counts as success), so it never rewards seed waste.
-function allClearAimValue(res, fever, req) {
+// fever. v9 (Hakuho 2026-12-11: fever all-clear never aimed at):
+// the v8 gate (shaping only when the seed requirement was met)
+// was too strict — most fever fires that could set up an
+// all-clear are sub-requirement, so the aim term never fired.
+// Now fever shaping is wider and much stronger (Hakuho: all-clear
+// value may be very strong), BUT only when the all-clear is
+// reachable within 3 moves (depth <= 2 from the root): aiming
+// further out in fever gets you killed. Beyond 3 moves the fever
+// shaping drops to a faint hint (x0.1). Actual all-clear stays
+// strong at any depth — it is real, not a plan. The graded
+// seed-waste penalty still applies on top.
+function allClearAimValue(res, fever, req, depth) {
   if (res.chains <= 0) return 0;
-  if (fever && !res.allClear && req != null && res.chains < req) return 0;
-  if (res.allClear) return fever ? 6000 : 4000;
+  const near = depth == null || depth <= 2; // within 3 moves incl. root
+  if (res.allClear) return fever ? 12000 : 6000;
   let r = 0;
   for (let y = 1; y <= 19; y++) {
     for (let x = 1; x <= 6; x++) if (res.board[y * 8 + x] !== 0) r++;
   }
+  if (r === 0) return fever ? 12000 : 6000; // empty board is an all-clear even if the flag was not set
+  if (fever) {
+    if (r > 20) return 0;
+    const base = (20 - r) * 400;
+    if (!near) return base * 0.1;
+    return (req != null && res.chains < req) ? base * 0.7 : base;
+  }
   if (r > 16) return 0;
-  if (r === 0) return fever ? 6000 : 4000; // empty board is an all-clear even if the flag was not set
-  return (16 - r) * (fever ? 140 : 90);
+  return (16 - r) * 140;
+}
+
+// Waste-fire penalty (v9, Hakuho 2026-12-11): 1-2 chain fires in a
+// quiet position waste the structure — a human essentially never
+// fires them voluntarily. Returns a positive penalty magnitude.
+// Exempt: not quiet (offset/defense/fever handled elsewhere),
+// all-clear or near-all-clear (<=6 cells left: on the way to an
+// all-clear), ojama-erasing fires (digging out), and emergency
+// fires with the choke columns already at height >= 9.
+function wasteFirePenalty(res, quiet, parentSpawnH) {
+  if (!quiet || res.chains < 1 || res.chains > 2) return 0;
+  if (res.allClear || res.erasedOjama > 0) return 0;
+  if (parentSpawnH != null && parentSpawnH >= 9) return 0;
+  let r = 0;
+  for (let y = 1; y <= 19; y++) {
+    for (let x = 1; x <= 6; x++) if (res.board[y * 8 + x] !== 0) r++;
+  }
+  if (r <= 6) return 0;
+  return res.chains === 1
+    ? (TUNE.waste1 != null ? TUNE.waste1 : 3000)
+    : (TUNE.waste2 != null ? TUNE.waste2 : 2200);
 }
 
 // Generic (non-root) fire value used inside the beam. parentPot is the
 // real chain potential of the board the piece was placed on: firing
 // far below the built potential wastes the build (same discipline as
 // the root rule), completing it is rewarded.
-function fireGeneric(res, rate, fever, req, parentPot, quiet, parentSpawnH) {
+function fireGeneric(res, rate, fever, req, parentPot, quiet, parentSpawnH, depth) {
   if (res.chains <= 0) return 0;
   const gen = Math.floor(res.score / rate);
   let v = res.chains * res.chains * 60 + gen * 5 + res.erasedOjama * 9;
-  v += allClearAimValue(res, fever, req);
+  v += allClearAimValue(res, fever, req, depth);
   if (fever && !res.allClear && res.chains < req) v -= 3000 + (req - res.chains) * 2500; // graded seed waste
   if (!fever && parentPot != null) {
     if (res.chains < parentPot) v -= (parentPot - res.chains) * 800;
@@ -1027,6 +1072,7 @@ function fireGeneric(res, rate, fever, req, parentPot, quiet, parentSpawnH) {
   if (quiet && res.chains < 10 && (parentSpawnH == null || parentSpawnH < 8)) {
     v -= (10 - res.chains) * 700;
   }
+  v -= wasteFirePenalty(res, quiet, parentSpawnH);
   return v;
 }
 
@@ -1119,6 +1165,7 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
         // the build must not override the beam's whole-line value.
         v -= (target - res.chains) * 450 * (sh >= 8 ? 0.15 : 1);
       }
+      v -= wasteFirePenalty(res, true, sh);
       if (sh >= 10 && res.chains >= 3) v += 2000; // emergency fire to survive
       if (res.chains >= 8) v += (res.chains - 7) * 400;
       if (res.chains >= 10) v += (res.chains - 9) * 800;
@@ -1170,6 +1217,7 @@ function feverRootValue(res, st, rate, incoming) {
       // instead of a flat cliff (a flat -20000 made every root equal
       // whenever success was unreachable this move).
       v -= 3000 + (st.req - res.chains) * 2500;
+      v += allClearAimValue(res, true, st.req); // v9: sub-req fires can still aim at all-clear
     }
     const surplus = Math.max(0, gen - layers); // two-layer offset first
     v += surplus * 10;
@@ -1256,13 +1304,13 @@ function extendLine(seed, pieces, chainTable, rate, fever, req, quiet) {
     const nextMap = new Map();
     let aborted = false;
     for (const s of beam) {
-      if (isDead(s.board)) continue; // v7 fix 1: dead boards are terminal — never expanded
+      if (isDead(s.board) || s.terminal) continue; // dead and fever-fired boards are terminal — never expanded
       for (const pl of placements(s.board, piece)) {
         expansions++;
         WORK_LEFT -= COST_EXPANSION;
         if ((expansions & 15) === 0 && (WORK_LEFT <= 0 || Date.now() > WALL_DEADLINE)) { aborted = true; break; }
         const res = resolve(pl.placed, chainTable, 4);
-        const acc = s.acc + fireGeneric(res, rate, fever, req, s.pot, quiet, s.spawnH) * discount;
+        const acc = s.acc + fireGeneric(res, rate, fever, req, s.pot, quiet, s.spawnH, 99) * discount;
         const sig = boardSig(res.board);
         const prev = nextMap.get(sig);
         if (!prev || acc > prev.acc) nextMap.set(sig, { board: res.board, acc, pot: 0, spawnH: 0, rank: -Infinity });
@@ -1355,6 +1403,12 @@ function planFromState(st) {
       vc: ev.vc,
       pot: ev.pot,
       spawnH: ev.spawnH,
+      // Fever fire is terminal (Hakuho 2026-12-11): once the seed
+      // chain fires, the real board is replaced by the next seed, so
+      // evaluating lines beyond the fire only invents moves that
+      // block the firing point. Static eval of the post-fire board
+      // stays; expansion beyond it does not.
+      terminal: !!(st.fever && res.chains > 0 && (res.chains >= st.req || res.allClear)),
     });
   }
   if (!roots.length) { WORK_LEFT = Infinity; WALL_DEADLINE = Infinity; EVAL_CACHE = null; return null; }
@@ -1374,7 +1428,7 @@ function planFromState(st) {
   const quiet = !st.fever && incoming === 0;
 
   // Beam search over the remaining queue.
-  let beam = roots.map(r => ({ board: r.board, acc: r.acc, rootKey: r.key, vc: r.vc, pot: r.pot, spawnH: r.spawnH }));
+  let beam = roots.map(r => ({ board: r.board, acc: r.acc, rootKey: r.key, vc: r.vc, pot: r.pot, spawnH: r.spawnH, terminal: r.terminal }));
   const maxDepth = Math.min(queue.length, MAX_PIECES);
   let expansions = 0;
   for (let depth = 1; depth < maxDepth; depth++) {
@@ -1396,11 +1450,13 @@ function planFromState(st) {
         // off, i.e. plain exhaustion).
         if ((expansions & 15) === 0 && (WORK_LEFT <= mainFloor || Date.now() > WALL_DEADLINE)) { aborted = true; break; }
         const res = resolve(pl.placed, chainTable, 4);
-        const acc = s.acc + fireGeneric(res, rate, st.fever, st.req, s.pot, quiet, s.spawnH) * discount;
+        const acc = s.acc + fireGeneric(res, rate, st.fever, st.req, s.pot, quiet, s.spawnH, depth) * discount;
         let sig = '';
         for (let i = 0; i < 160; i++) sig += res.board[i];
-        const prev = nextMap.get(sig);
-        if (!prev || acc > prev.acc) nextMap.set(sig, { board: res.board, acc, rootKey: s.rootKey, vc: 0, pot: 0, spawnH: 0 });
+        const terminal = !!(st.fever && res.chains > 0 && (res.chains >= st.req || res.allClear));
+        const mapKey = terminal ? sig + 'T' : sig;
+        const prev = nextMap.get(mapKey);
+        if (!prev || acc > prev.acc) nextMap.set(mapKey, { board: res.board, acc, rootKey: s.rootKey, vc: 0, pot: 0, spawnH: 0, terminal });
       }
       if (aborted) break;
     }
@@ -1638,7 +1694,7 @@ if (typeof module !== 'undefined' && module.exports) {
     parseBoard, parseInts, parseQueue, decodeBonus, rateAt,
     heightsOf, isDead, findGroups, resolve, pieceCells, applyCells,
     placements, humanReachable, dropOjama, virtualChains, potential1, potential2, tailLinkValue, gtrScore, evalBoard, evalBoardFull, fireGeneric,
-    normalRootValue, feverRootValue, absorbCap, planFromState, stateFromArgs,
+    normalRootValue, feverRootValue, absorbCap, wasteFirePenalty, planFromState, stateFromArgs,
     planFromArgs, SHAPES, AXIS_INDEX, groupBonus, colorBonus,
     PLAN_BUDGET_MS, BEAM_WIDTH, MAX_PIECES,
   };
