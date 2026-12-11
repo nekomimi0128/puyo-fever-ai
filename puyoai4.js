@@ -36,6 +36,19 @@
  * are untouched. A finishing 2-chain against a dying opponent
  * cannot be judged: the bridge does not pass the opponent board.
  * Fever's own verified score/bonus/rate tables are untouched.
+ * v10 = v9 + opponent-board evaluation (Hakuho 2026-12-11: solo
+ * modes must not evaluate the opponent; two-player mode only).
+ * The bridge now also passes OS_2p_clouddata (OPPBOARD) and
+ * PUYO_GAMEMODE (GAMEMODE). Opponent evaluation is active only
+ * when GAMEMODE is exactly 'vs'; every other mode keeps v9
+ * behaviour bit-for-bit. Uses: a dying opponent exempts 1-2
+ * chain finishing fires from the waste penalty and earns a kill
+ * bonus at the root; an opponent holding a big chain potential
+ * slightly rewards early harassment fires. Opponent board format
+ * (Hakuho): clouddata chars 109-252, 144 chars, 2 chars per cell
+ * (colour + connection), 6 cols x 12 rows, row-major from the
+ * bottom-left (matches the opponent-board drawing blocks).
+ * Colour 0 empty, 1-5 colour puyo, >=6 ojama.
  *
  * All heavy work (engine-faithful simulation + beam search + evaluation)
  * lives here in JavaScript. The Scratch side is a thin bridge in the AI
@@ -1031,6 +1044,55 @@ function allClearAimValue(res, fever, req, depth) {
   return (16 - r) * 140;
 }
 
+
+// ------------------------------------------------------- opponent board
+// Parse OS_2p_clouddata into the internal 160-cell board. Accepts
+// either the full clouddata string (>=252 chars; board segment is
+// chars 109-252) or the bare 144-char segment. Internal colours are
+// 2..5, so opponent colours 1..4 map to 2..5 and the 5th colour maps
+// to 6 (inert for findGroups, which only groups 2..5 — potential is
+// approximate when the opponent uses 5 colours). Ojama (>=6) -> 7.
+// The connection digit is ignored: heights/potential only need colour.
+function parseOppBoard(str) {
+  const raw = String(str == null ? '' : str).replace(/\s+/g, '');
+  let seg = null;
+  if (raw.length >= 252) seg = raw.slice(108, 252);
+  else if (raw.length === 144) seg = raw;
+  else return null;
+  const b = new Uint8Array(160);
+  for (let y = 0; y < 20; y++) { b[y * 8 + 0] = 1; b[y * 8 + 7] = 1; }
+  for (let x = 0; x < 8; x++) b[x] = 1;
+  let filled = 0;
+  for (let i = 0; i < 72; i++) {
+    const c = seg.charCodeAt(i * 2) - 48;
+    if (!(c >= 1 && c <= 9)) continue;
+    const x = (i % 6) + 1;
+    const y = Math.floor(i / 6) + 1;
+    b[y * 8 + x] = c >= 6 ? OJAMA : (c === 5 ? 6 : c + 1);
+    filled++;
+  }
+  if (!filled) return null; // empty/garbage segment: no opponent to read
+  return b;
+}
+
+// Opponent danger/threat summary. dying: choke columns (3/4) nearly
+// full, so a small ojama drop finishes them. threat: opponent holds
+// a big real chain potential (potential1, same measure as own board).
+function evalOpponent(board, chainTable) {
+  if (!board) return null;
+  const h = heightsOf(board);
+  const chokeH = Math.max(h[3], h[4]);
+  let total = 0, maxH = 0;
+  for (let x = 1; x <= 6; x++) { total += h[x]; if (h[x] > maxH) maxH = h[x]; }
+  const avgH = total / 6;
+  const pot = chainTable ? potential1(board, chainTable).pot : 0;
+  return {
+    chokeH, avgH, maxH, pot,
+    dying: chokeH >= 10 || (chokeH >= 9 && avgH >= 7),
+    threat: pot >= 8,
+  };
+}
+
 // Waste-fire penalty (v9, Hakuho 2026-12-11): 1-2 chain fires in a
 // quiet position waste the structure — a human essentially never
 // fires them voluntarily. Returns a positive penalty magnitude.
@@ -1038,7 +1100,8 @@ function allClearAimValue(res, fever, req, depth) {
 // all-clear or near-all-clear (<=6 cells left: on the way to an
 // all-clear), ojama-erasing fires (digging out), and emergency
 // fires with the choke columns already at height >= 9.
-function wasteFirePenalty(res, quiet, parentSpawnH) {
+function wasteFirePenalty(res, quiet, parentSpawnH, oppDying) {
+  if (oppDying) return 0; // finishing fire against a dying opponent (v10)
   if (!quiet || res.chains < 1 || res.chains > 2) return 0;
   if (res.allClear || res.erasedOjama > 0) return 0;
   if (parentSpawnH != null && parentSpawnH >= 9) return 0;
@@ -1056,7 +1119,7 @@ function wasteFirePenalty(res, quiet, parentSpawnH) {
 // real chain potential of the board the piece was placed on: firing
 // far below the built potential wastes the build (same discipline as
 // the root rule), completing it is rewarded.
-function fireGeneric(res, rate, fever, req, parentPot, quiet, parentSpawnH, depth) {
+function fireGeneric(res, rate, fever, req, parentPot, quiet, parentSpawnH, depth, oppEval) {
   if (res.chains <= 0) return 0;
   const gen = Math.floor(res.score / rate);
   let v = res.chains * res.chains * 60 + gen * 5 + res.erasedOjama * 9;
@@ -1072,7 +1135,7 @@ function fireGeneric(res, rate, fever, req, parentPot, quiet, parentSpawnH, dept
   if (quiet && res.chains < 10 && (parentSpawnH == null || parentSpawnH < 8)) {
     v -= (10 - res.chains) * 700;
   }
-  v -= wasteFirePenalty(res, quiet, parentSpawnH);
+  v -= wasteFirePenalty(res, quiet, parentSpawnH, !!(oppEval && oppEval.dying));
   return v;
 }
 
@@ -1165,7 +1228,16 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
         // the build must not override the beam's whole-line value.
         v -= (target - res.chains) * 450 * (sh >= 8 ? 0.15 : 1);
       }
-      v -= wasteFirePenalty(res, true, sh);
+      const opp = st.oppEval || null;
+      v -= wasteFirePenalty(res, true, sh, !!(opp && opp.dying));
+      // v10 opponent reading (vs mode only; st.oppEval is null in
+      // solo modes, so this whole block is inert there).
+      if (opp && opp.dying && res.chains >= 1 && res.chains <= 2) {
+        v += 2500 + gen * 30; // finishing fire: ojama now can end it
+      }
+      if (opp && opp.threat && res.chains >= 3 && gen >= 6) {
+        v += 600; // early harassment before their big chain lands
+      }
       if (sh >= 10 && res.chains >= 3) v += 2000; // emergency fire to survive
       if (res.chains >= 8) v += (res.chains - 7) * 400;
       if (res.chains >= 10) v += (res.chains - 9) * 800;
@@ -1310,7 +1382,7 @@ function extendLine(seed, pieces, chainTable, rate, fever, req, quiet) {
         WORK_LEFT -= COST_EXPANSION;
         if ((expansions & 15) === 0 && (WORK_LEFT <= 0 || Date.now() > WALL_DEADLINE)) { aborted = true; break; }
         const res = resolve(pl.placed, chainTable, 4);
-        const acc = s.acc + fireGeneric(res, rate, fever, req, s.pot, quiet, s.spawnH, 99) * discount;
+        const acc = s.acc + fireGeneric(res, rate, fever, req, s.pot, quiet, s.spawnH, 99, null) * discount;
         const sig = boardSig(res.board);
         const prev = nextMap.get(sig);
         if (!prev || acc > prev.acc) nextMap.set(sig, { board: res.board, acc, pot: 0, spawnH: 0, rank: -Infinity });
@@ -1365,6 +1437,9 @@ function planFromState(st) {
   WORK_LEFT = workBudget;
   WALL_DEADLINE = t0 + (TUNE.wallCapMs != null ? TUNE.wallCapMs : WALL_CAP_MS);
   EVAL_CACHE = new Map();
+  // v10: opponent evaluation, two-player ('vs') mode only. In solo
+  // modes st.oppBoard stays null and nothing below changes behaviour.
+  st.oppEval = st.oppBoard ? evalOpponent(st.oppBoard, chainTable) : null;
   // When the EV pass is on, the main beam stops early so the futures
   // pass has work left inside the same total budget. The reserve is
   // converted from its ms denomination (TUNE.evReserveMs, default
@@ -1450,7 +1525,7 @@ function planFromState(st) {
         // off, i.e. plain exhaustion).
         if ((expansions & 15) === 0 && (WORK_LEFT <= mainFloor || Date.now() > WALL_DEADLINE)) { aborted = true; break; }
         const res = resolve(pl.placed, chainTable, 4);
-        const acc = s.acc + fireGeneric(res, rate, st.fever, st.req, s.pot, quiet, s.spawnH, depth) * discount;
+        const acc = s.acc + fireGeneric(res, rate, st.fever, st.req, s.pot, quiet, s.spawnH, depth, st.oppEval) * discount;
         let sig = '';
         for (let i = 0; i < 160; i++) sig += res.board[i];
         const terminal = !!(st.fever && res.chains > 0 && (res.chains >= st.req || res.allClear));
@@ -1595,6 +1670,11 @@ function stateFromArgs(args) {
     elapsed: num(args.ELAPSED),
     oppGauge: num(args.OPPGAUGE),
     oppFever: num(args.OPPFEVER) ? 1 : 0,
+    // v10: opponent board is read only in two-player mode.
+    gameMode: String(args.GAMEMODE == null ? '' : args.GAMEMODE),
+    oppBoard: String(args.GAMEMODE == null ? '' : args.GAMEMODE) === 'vs'
+      ? parseOppBoard(args.OPPBOARD) : null,
+    oppEval: null,
   };
 }
 
@@ -1650,7 +1730,7 @@ class PuyoAIV4 {
         {
           opcode: 'plan',
           blockType: Scratch.BlockType.REPORTER,
-          text: 'AI plan board [BOARD] queue [QUEUE] fever [FEVER] gauge [GAUGE] remain [REMAIN] req [REQ] seed [SEED] keep [KEEP] mywarn [MYWARN] oppwarn [OPPWARN] layer1 [LAYER1] layer2 [LAYER2] bonusN [BONUSN] bonusF [BONUSF] rates [RATES] elapsed [ELAPSED] oppgauge [OPPGAUGE] oppfever [OPPFEVER]',
+          text: 'AI plan board [BOARD] queue [QUEUE] fever [FEVER] gauge [GAUGE] remain [REMAIN] req [REQ] seed [SEED] keep [KEEP] mywarn [MYWARN] oppwarn [OPPWARN] layer1 [LAYER1] layer2 [LAYER2] bonusN [BONUSN] bonusF [BONUSF] rates [RATES] elapsed [ELAPSED] oppgauge [OPPGAUGE] oppfever [OPPFEVER] oppboard [OPPBOARD] gamemode [GAMEMODE]',
           arguments: {
             BOARD: { type: Scratch.ArgumentType.STRING, defaultValue: '' },
             QUEUE: { type: Scratch.ArgumentType.STRING, defaultValue: '' },
@@ -1670,6 +1750,8 @@ class PuyoAIV4 {
             ELAPSED: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
             OPPGAUGE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
             OPPFEVER: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+            OPPBOARD: { type: Scratch.ArgumentType.STRING, defaultValue: '' },
+            GAMEMODE: { type: Scratch.ArgumentType.STRING, defaultValue: '' },
           },
         },
       ],
@@ -1694,7 +1776,7 @@ if (typeof module !== 'undefined' && module.exports) {
     parseBoard, parseInts, parseQueue, decodeBonus, rateAt,
     heightsOf, isDead, findGroups, resolve, pieceCells, applyCells,
     placements, humanReachable, dropOjama, virtualChains, potential1, potential2, tailLinkValue, gtrScore, evalBoard, evalBoardFull, fireGeneric,
-    normalRootValue, feverRootValue, absorbCap, wasteFirePenalty, planFromState, stateFromArgs,
+    normalRootValue, feverRootValue, absorbCap, wasteFirePenalty, parseOppBoard, evalOpponent, planFromState, stateFromArgs,
     planFromArgs, SHAPES, AXIS_INDEX, groupBonus, colorBonus,
     PLAN_BUDGET_MS, BEAM_WIDTH, MAX_PIECES,
   };
