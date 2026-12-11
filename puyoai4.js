@@ -62,6 +62,21 @@
  * Default budget 450k -> 360k work units (PLAN_BUDGET_MS
  * 187.5 -> 150),
  * wall-clock runaway guard 500 -> 400 ms.
+ * v10d (Hakuho live verdict on v10c, 2026-12-11): fires were
+ * mostly 4-8 chains, none >= 10; a 1-chain is only acceptable as
+ * digging (ojama erase / choke-column relief / composite
+ * emergency), never merely because it was the best-looking move.
+ * Waste penalties for quiet 1/2-chain fires are roughly doubled,
+ * choke relief counts as digging, and the quiet fire target
+ * rises 10 -> 11 with stronger shaping in root and beam, so
+ * mid chains are held and built instead of fired early. Fever:
+ * low seeds were fired at requirement instead of extended —
+ * over-requirement chains now earn an extension bonus (stronger
+ * at low req) in root and beam instead of the old over-fire
+ * penalty, beam fever success is valued comparably to root
+ * success so a build-then-extend line can beat firing now, and
+ * firing well below the board potential / below a reachable
+ * extension while fever time remains is penalised.
  * Absorb/counter balance (Hakuho 2026-12-11): when the opponent
  * holds a big chain potential (threat), prefer offset/counter
  * fires and only absorb within a safely non-lethal range — the
@@ -146,7 +161,7 @@ const SHAPES = [
 const AXIS_INDEX = { '1': 0, '2': 1, 't': 2, 'n': 3 };
 
 // Search tuning.
-const PLAN_BUDGET_MS = 150;      // reference budget (ms) the work budget is calibrated from; 150 * 2400 = 360,000 units (v10b lightening, Hakuho 2026-12-11; was 187.5 / 450k)
+const PLAN_BUDGET_MS = 187.5;    // reference budget (ms) the work budget is calibrated from; 187.5 * 2400 = 450,000 units (v10d: the v10b cut to 360k measurably cost chains/survival in same-seed bench — max 10/9/5, 869 moves vs 12/9/12, 1162 moves at 450k — so the budget cut is reverted; memoisation/cache lightening stays)
 const BEAM_WIDTH = 90;           // beam width per depth
 const MAX_PIECES = 8;            // current + up to 7 from the queue
 const DEATH_VALUE = -1000000;
@@ -1204,9 +1219,20 @@ function wasteFirePenalty(res, quiet, parentSpawnH, oppDying, parentBoard, paren
   }
   if (r <= 6) return 0;
   const base = res.chains === 1
-    ? (TUNE.waste1 != null ? TUNE.waste1 : 3000)
-    : (TUNE.waste2 != null ? TUNE.waste2 : 2200);
-  return base * (1 - emergencyDigFactor(parentBoard, parentSpawnH, parentPot));
+    ? (TUNE.waste1 != null ? TUNE.waste1 : 6500)
+    : (TUNE.waste2 != null ? TUNE.waste2 : 4500);
+  // Choke-column relief is digging too (v10d): a small fire that
+  // drops the choke columns by >= 3 (from >= 8) is excused, by 2
+  // is half price. Without ojama erased, choke relief, or the
+  // composite emergency, a quiet 1-2 chain must not win merely
+  // by being the best-looking move (Hakuho 2026-12-11).
+  let dig = emergencyDigFactor(parentBoard, parentSpawnH, parentPot);
+  if (parentSpawnH != null && parentSpawnH >= 8 && res.board) {
+    const postSpawnH = spawnHeightOf(res.board);
+    if (postSpawnH <= parentSpawnH - 3) dig = Math.max(dig, 1);
+    else if (postSpawnH <= parentSpawnH - 2) dig = Math.max(dig, 0.5);
+  }
+  return base * (1 - dig);
 }
 
 // Generic (non-root) fire value used inside the beam. parentPot is the
@@ -1219,15 +1245,31 @@ function fireGeneric(res, rate, fever, req, parentPot, quiet, parentSpawnH, dept
   let v = res.chains * res.chains * 60 + gen * 5 + res.erasedOjama * 9;
   v += allClearAimValue(res, fever, req, depth);
   if (fever && !res.allClear && res.chains < req) v -= 3000 + (req - res.chains) * 2500; // graded seed waste
+  if (fever && req != null && (res.chains >= req || res.allClear)) {
+    // Fever success inside the beam must be valued comparably to
+    // root success, or firing a low seed immediately always beats
+    // building one more move and extending it (v10d, Hakuho:
+    // low seeds were not extended). Excess over req earns an
+    // extension bonus, stronger when req is low.
+    const excess = Math.max(0, res.chains - req);
+    v += 28000 + excess * (req <= 6 ? 4000 : 2000) + excess * excess * 300;
+    if (parentPot != null && res.chains < parentPot) {
+      v -= (parentPot - res.chains) * (req <= 6 ? 1500 : 800); // fired below reachable extension
+    }
+  }
   if (!fever && parentPot != null) {
-    if (res.chains < parentPot) v -= (parentPot - res.chains) * 800;
+    if (res.chains < parentPot) v -= (parentPot - res.chains) * 1000;
     else if (res.chains >= 5) v += 200 * res.chains; // completed the build
   }
   // Quiet-time discipline inside the beam: while there is room to build,
   // a small voluntary fire is a waste of the structure. Kept at shaping
   // strength (700/chain) so it adjusts lines rather than deciding them.
-  if (quiet && res.chains < 10 && (parentSpawnH == null || parentSpawnH < 8)) {
-    v -= (10 - res.chains) * 700;
+  if (quiet && res.chains < 11) {
+    // v10d: target 11 while there is room to build. (Keeping the
+    // discipline on at spawnH >= 8 was tried and measurably
+    // killed survival in same-seed bench: tall boards must fire.)
+    const f = (parentSpawnH == null || parentSpawnH < 8) ? 1 : 0;
+    v -= (11 - res.chains) * 800 * f;
   }
   v -= wasteFirePenalty(res, quiet, parentSpawnH, !!(oppEval && oppEval.dying), parentBoard, parentPot);
   if (oppEval && oppEval.threat && res.chains >= 3 && gen >= 6) v += 400;
@@ -1339,11 +1381,12 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
       const sh = spawnHeightOf(st.board);
       // Demand: the board's real potential, and at least a 10-chain
       // while there is still room to keep building.
-      const target = sh < 8 ? Math.max(pot, 10) : pot;
+      const target = sh < 8 ? Math.max(pot, 11) : pot;
       if (res.chains < target) {
-        // Shaping adjustment only (450/chain): the demand to complete
-        // the build must not override the beam's whole-line value.
-        v -= (target - res.chains) * 450 * (sh >= 8 ? 0.15 : 1);
+        // v10d: stronger shaping (650/chain, target 11) — v10c
+        // fired mostly 4-8 chains and never reached 10 in live
+        // play; mid chains in a quiet position are held and built.
+        v -= (target - res.chains) * 650 * (sh >= 8 ? 0.15 : 1);
       }
       const opp = st.oppEval || null;
       v -= wasteFirePenalty(res, true, sh, !!(opp && opp.dying), st.board, pot);
@@ -1390,7 +1433,7 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
 }
 
 // Root-move context value, fever state.
-function feverRootValue(res, st, rate, incoming) {
+function feverRootValue(res, st, rate, incoming, chainTable) {
   const gen = Math.floor(res.score / rate);
   const layers = st.layer1 + st.layer2;
   let v = 0;
@@ -1400,9 +1443,23 @@ function feverRootValue(res, st, rate, incoming) {
     if (success) {
       let tg = Math.min(Math.max(res.chains - 2, 0), 15) / 13 * 6.5;
       if (res.allClear) tg += 5;
-      v += 50000 + tg * 60;
+      v += 34000 + tg * 60;
       v += allClearAimValue(res, true, st.req); // fever all-clear / near-clear aiming
-      if (!res.allClear && res.chains > st.req) v -= (res.chains - st.req) * 300;
+      // Extension bonus (v10d): chains beyond the seed requirement
+      // are rewarded, not penalised — stronger at low req, where
+      // Hakuho found the AI fired the seed as-is instead of
+      // extending it. Base success was lowered 50000 -> 34000 and
+      // beam success raised (fireGeneric) so a build-then-extend
+      // line can actually beat firing immediately.
+      const excess = Math.max(0, res.chains - st.req);
+      v += excess * (st.req <= 6 ? 4000 : 2000) + excess * excess * 300;
+      // Hold incentive: with fever time left and a reachable
+      // extension above what this fire achieves, firing a low
+      // seed now is discounted by the extension forgone.
+      if (!res.allClear && st.req <= 6 && st.remain >= 8 && chainTable && st.board) {
+        const pot = rootPotential(st, chainTable);
+        if (pot > res.chains + 1) v -= Math.min(12000, (pot - res.chains) * 1500);
+      }
     } else if (incoming > 0) {
       // Fever-side danger: clearing at all prevents the drop — defense
       // outranks the seed-waste penalty.
@@ -1589,7 +1646,7 @@ function planFromState(st) {
   for (const pl of placements(st.board, queue[0])) {
     const res = resolve(pl.placed, chainTable, 4);
     const ctx = st.fever
-      ? feverRootValue(res, st, rate, incoming)
+      ? feverRootValue(res, st, rate, incoming, chainTable)
       : normalRootValue(res, st, rate, incoming, chainTable);
     const ev = evalBoardFull(ctx.board, chainTable);
     roots.push({
