@@ -49,6 +49,24 @@
  * (colour + connection), 6 cols x 12 rows, row-major from the
  * bottom-left (matches the opponent-board drawing blocks).
  * Colour 0 empty, 1-5 colour puyo, >=6 ojama.
+ * v10b = v10 lightened + two Hakuho directives (2026-12-11):
+ * thinking time was too long; against a dying opponent aim for a
+ * 2-chain same-colour double erase as the finisher; avoid torn
+ * (chigiri) placements because they land slowly. Lightening, same
+ * evaluation otherwise: root potential of the current board is
+ * computed once per plan instead of once per root; opponent
+ * evaluation is cached across plan calls while the opponent board
+ * is unchanged and its potential scan stops at the threat
+ * threshold (pot >= 8 is all the root logic reads); heightsOf
+ * scans top-down; board signatures use fromCharCode.apply.
+ * Default budget 450k -> 360k work units (PLAN_BUDGET_MS
+ * 187.5 -> 150),
+ * wall-clock runaway guard 500 -> 400 ms.
+ * Absorb/counter balance (Hakuho 2026-12-11): when the opponent
+ * holds a big chain potential (threat), prefer offset/counter
+ * fires and only absorb within a safely non-lethal range — the
+ * absorb gate tightens (spawn height and cap fraction) and the
+ * absorb bonus halves, while offset and harassment bonuses rise.
  *
  * All heavy work (engine-faithful simulation + beam search + evaluation)
  * lives here in JavaScript. The Scratch side is a thin bridge in the AI
@@ -128,7 +146,7 @@ const SHAPES = [
 const AXIS_INDEX = { '1': 0, '2': 1, 't': 2, 'n': 3 };
 
 // Search tuning.
-const PLAN_BUDGET_MS = 187.5;    // reference budget (ms) the work budget is calibrated from; 187.5 * 2400 = 450,000 units (shipped default, Hakuho decision 2026-12-10)
+const PLAN_BUDGET_MS = 150;      // reference budget (ms) the work budget is calibrated from; 150 * 2400 = 360,000 units (v10b lightening, Hakuho 2026-12-11; was 187.5 / 450k)
 const BEAM_WIDTH = 90;           // beam width per depth
 const MAX_PIECES = 8;            // current + up to 7 from the queue
 const DEATH_VALUE = -1000000;
@@ -170,7 +188,7 @@ const TUNE = (typeof globalThis !== 'undefined' && globalThis.__PUYO_TUNE) || {}
 // >=8 chains 29/30, >=10 23/30, avg plan ~158 ms — accepted by
 // Hakuho 2026-12-10).
 const WORK_PER_MS = 2400;
-const WALL_CAP_MS = 500;         // runaway guard only, not the budget
+const WALL_CAP_MS = 400;         // runaway guard only, not the budget
 const COST_EXPANSION = 40;
 const COST_EVAL = 100;
 const COST_POT_RESOLVE = 60;
@@ -196,9 +214,7 @@ let WALL_DEADLINE = Infinity;
 // table is fixed within a call, so cached results stay exact.
 let EVAL_CACHE = null;
 function boardSig(b) {
-  let s = '';
-  for (let i = 0; i < 160; i++) s += String.fromCharCode(b[i]);
-  return s;
+  return String.fromCharCode.apply(null, b);
 }
 
 // v5 feature gates. TUNE overrides win; the defaults below are the
@@ -279,7 +295,7 @@ function heightsOf(b) {
   const h = new Int32Array(8);
   for (let x = 1; x <= 6; x++) {
     let top = 0;
-    for (let y = 1; y <= 19; y++) if (b[y * 8 + x] !== 0) top = y;
+    for (let y = 19; y >= 1; y--) if (b[y * 8 + x] !== 0) { top = y; break; }
     h[x] = top;
   }
   return h;
@@ -365,7 +381,7 @@ function resolve(boardIn, chainTable, minGroup) {
     if (mult < 1) mult = 1;
     const stepScore = 10 * erased * mult;
     score += stepScore;
-    steps.push({ erased, score: stepScore });
+    steps.push({ erased, score: stepScore, groups: groups.length, colors: colors.size });
     const ojSet = new Set();
     for (const c of eraseSet) {
       const cx = c & 7;
@@ -464,7 +480,25 @@ function placements(board, piece) {
       const sig = parts.sort().join('|');
       if (seen.has(sig)) continue;
       seen.add(sig);
-      out.push({ px, d, cells, placed });
+      // Torn (chigiri) amount: how far the piece's parts separate
+      // vertically when landing. For each occupied column the rigid
+      // landing base is h[col] + 1 - (lowest dy in that column);
+      // if the bases differ across columns the piece tears, and the
+      // lower part keeps falling after the upper part rests — slow
+      // to place (Hakuho 2026-12-11: avoid torn placements).
+      let torn = 0;
+      if (byCol.size > 1) {
+        let lo = Infinity, hi = -Infinity;
+        for (const [col, list] of byCol) {
+          let minDy = Infinity;
+          for (const c of list) if (c.dy < minDy) minDy = c.dy;
+          const base = h[col] + 1 - minDy;
+          if (base < lo) lo = base;
+          if (base > hi) hi = base;
+        }
+        torn = hi - lo;
+      }
+      out.push({ px, d, cells, placed, torn });
     }
   }
   return out;
@@ -735,7 +769,7 @@ function chiRoom(boardWithTrigger, trigCol) {
 // best trigger; remainTail / chi describe that trigger's aftermath
 // (ama §3.6): the chain-tail link value of the post-resolve board and
 // the tail-extension room beside the trigger column.
-function potential1(board, chainTable) {
+function potential1(board, chainTable, stopAt) {
   // Out of work, potential is unaffordable: report none.
   if (WORK_LEFT <= 0) {
     return { pot: 0, erased: 0, remainTail: 0, chi: 0 };
@@ -788,6 +822,7 @@ function potential1(board, chainTable) {
       const res = resolve(nb, chainTable, 4);
       if (res.chains > best) {
         best = res.chains;
+        if (stopAt != null && best >= stopAt) return { pot: best, erased: res.erasedTotal, remainTail: 0, chi: 0 };
         bestErased = res.erasedTotal;
         // ama §3.6: score what the trigger leaves behind, not just the
         // chain itself — remain-field links (the seed of the next
@@ -1085,12 +1120,48 @@ function evalOpponent(board, chainTable) {
   let total = 0, maxH = 0;
   for (let x = 1; x <= 6; x++) { total += h[x]; if (h[x] > maxH) maxH = h[x]; }
   const avgH = total / 6;
-  const pot = chainTable ? potential1(board, chainTable).pot : 0;
+  let filled = 0;
+  for (let i = 0; i < 160; i++) if (board[i] >= 2) filled++;
+  // pot >= 8 (threat) is impossible on a sparse board, and the scan
+  // can stop as soon as threat is proven: nothing reads pot beyond
+  // the threat boolean.
+  const pot = (chainTable && filled >= 32) ? potential1(board, chainTable, 8).pot : 0;
   return {
     chokeH, avgH, maxH, pot,
     dying: chokeH >= 10 || (chokeH >= 9 && avgH >= 7),
     threat: pot >= 8,
   };
+}
+
+// Opponent evaluation cache across plan calls (v10b): while the
+// opponent board is unchanged (plan can be asked again during the
+// same tsuno), reuse the previous summary instead of re-running
+// potential1. Keyed by board signature; one entry is enough.
+let OPP_EVAL_CACHE = null;
+function oppEvalCached(board, chainTable) {
+  const sig = boardSig(board);
+  if (OPP_EVAL_CACHE && OPP_EVAL_CACHE.sig === sig) return OPP_EVAL_CACHE.ev;
+  const ev = evalOpponent(board, chainTable);
+  OPP_EVAL_CACHE = { sig, ev };
+  return ev;
+}
+
+// Finishing fire shape (Hakuho 2026-12-11): against a dying
+// opponent, a 2-chain whose one step erases two groups of the same
+// colour at once (same-colour double erase) is the finisher to aim
+// for — the group bonus makes it send disproportionate ojama for
+// its chain count.
+function isKillFire(res) {
+  return res.chains === 2 && res.steps.some(st => st.groups >= 2 && st.colors === 1);
+}
+
+// Torn-placement penalty (Hakuho 2026-12-11): a torn placement
+// lands slowly, so prefer flat landings unless the line is worth
+// it. Applied at the root only — only the executed move actually
+// lands; penalising hypothetical beam placements measurably
+// distorted building and solo survival in bench.
+function tornPenalty(pl) {
+  return (pl.torn || 0) * (TUNE.tornW != null ? TUNE.tornW : 300);
 }
 
 // Waste-fire penalty (v9, Hakuho 2026-12-11): 1-2 chain fires in a
@@ -1104,15 +1175,19 @@ function wasteFirePenalty(res, quiet, parentSpawnH, oppDying) {
   if (oppDying) return 0; // finishing fire against a dying opponent (v10)
   if (!quiet || res.chains < 1 || res.chains > 2) return 0;
   if (res.allClear || res.erasedOjama > 0) return 0;
+  // Emergency exemption (widened v10b, Hakuho 2026-12-11): when own
+  // choke columns are near suffocation, fire single clears without
+  // hesitation — survival over structure.
   if (parentSpawnH != null && parentSpawnH >= 9) return 0;
   let r = 0;
   for (let y = 1; y <= 19; y++) {
     for (let x = 1; x <= 6; x++) if (res.board[y * 8 + x] !== 0) r++;
   }
   if (r <= 6) return 0;
-  return res.chains === 1
+  const base = res.chains === 1
     ? (TUNE.waste1 != null ? TUNE.waste1 : 3000)
     : (TUNE.waste2 != null ? TUNE.waste2 : 2200);
+  return parentSpawnH === 8 ? base * 0.5 : base;
 }
 
 // Generic (non-root) fire value used inside the beam. parentPot is the
@@ -1136,7 +1211,26 @@ function fireGeneric(res, rate, fever, req, parentPot, quiet, parentSpawnH, dept
     v -= (10 - res.chains) * 700;
   }
   v -= wasteFirePenalty(res, quiet, parentSpawnH, !!(oppEval && oppEval.dying));
+  if (oppEval && oppEval.threat && res.chains >= 3 && gen >= 6) v += 400;
+  if (oppEval && oppEval.dying && res.chains >= 1 && res.chains <= 2) {
+    v += 1200; // finishing fire against a dying opponent
+    if (isKillFire(res)) v += 1800; // 2-chain same-colour double erase
+  }
   return v;
+}
+
+// Current-board potential, memoised on the state object:
+// normalRootValue runs once per root placement but always asks
+// about the same board, so recomputing potential1 (and re-charging
+// the work budget) per root was pure waste. Keyed by board
+// signature so a reused state object never reads a stale value.
+function rootPotential(st, chainTable) {
+  const sig = boardSig(st.board);
+  if (st._rootPotSig === sig) return st._rootPot;
+  const pot = potential1(st.board, chainTable).pot;
+  st._rootPotSig = sig;
+  st._rootPot = pot;
+  return pot;
 }
 
 function spawnHeightOf(board) {
@@ -1204,9 +1298,13 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
         let bonus = 1200 + gen * 6;
         if (absorbSpawnH >= 12) bonus += 2500; // offset or (nearly) die
         else if (absorbSpawnH >= 9) bonus += 800;
+        // Opponent about to fire a big chain: offsetting now also
+        // answers the coming attack, so it outranks absorbing.
+        if (st.oppEval && st.oppEval.threat) bonus += 800;
         v += bonus;
       } else {
-        v += gen * 6 + 250 + (spawnHeightOf(st.board) >= 8 ? 250 : 0);
+        v += gen * 6 + 250 + (spawnHeightOf(st.board) >= 8 ? 250 : 0)
+          + (st.oppEval && st.oppEval.threat ? 400 : 0); // partial counter vs threat
       }
       // gauge: +1 per chain step while warnings remain (engine rule)
       let cum = 0;
@@ -1218,7 +1316,7 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
       if (st.gauge + steps >= 7) v += 6000;
       else v += 120 * steps;
     } else {
-      const pot = potential1(st.board, chainTable).pot;
+      const pot = rootPotential(st, chainTable);
       const sh = spawnHeightOf(st.board);
       // Demand: the board's real potential, and at least a 10-chain
       // while there is still room to keep building.
@@ -1234,9 +1332,10 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
       // solo modes, so this whole block is inert there).
       if (opp && opp.dying && res.chains >= 1 && res.chains <= 2) {
         v += 2500 + gen * 30; // finishing fire: ojama now can end it
+        if (isKillFire(res)) v += 2500; // aim for the same-colour double erase
       }
       if (opp && opp.threat && res.chains >= 3 && gen >= 6) {
-        v += 600; // early harassment before their big chain lands
+        v += 1000; // early harassment before their big chain lands
       }
       if (sh >= 10 && res.chains >= 3) v += 2000; // emergency fire to survive
       if (res.chains >= 8) v += (res.chains - 7) * 400;
@@ -1254,11 +1353,17 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
     // beam continues from the dropped board, so the damage is priced
     // by the evaluation as well.
     const cap = TUNE.absorbMax != null ? TUNE.absorbMax : absorbCap(st.board);
-    if (incoming <= cap) {
+    // Against a threatening opponent the next hit is already
+    // coming: absorb only well inside the non-lethal range
+    // (tighter cap fraction and spawn-height gate, halved bonus),
+    // so offset/counter lines win the comparison instead.
+    const threat = !!(st.oppEval && st.oppEval.threat);
+    const capEff = threat ? Math.floor(cap * 0.6) : cap;
+    if (incoming <= capEff) {
       const boardEff = incomingEff === incoming ? board : dropOjama(res.board, incomingEff);
-      if (!isDead(boardEff) && spawnHeightOf(boardEff) <= 9) {
-        const pot = potential1(st.board, chainTable).pot;
-        v += pot * (TUNE.absorbPotW != null ? TUNE.absorbPotW : 150);
+      if (!isDead(boardEff) && spawnHeightOf(boardEff) <= (threat ? 7 : 9)) {
+        const pot = rootPotential(st, chainTable);
+        v += pot * (TUNE.absorbPotW != null ? TUNE.absorbPotW : 150) * (threat ? 0.5 : 1);
       }
     }
   }
@@ -1439,7 +1544,7 @@ function planFromState(st) {
   EVAL_CACHE = new Map();
   // v10: opponent evaluation, two-player ('vs') mode only. In solo
   // modes st.oppBoard stays null and nothing below changes behaviour.
-  st.oppEval = st.oppBoard ? evalOpponent(st.oppBoard, chainTable) : null;
+  st.oppEval = st.oppBoard ? oppEvalCached(st.oppBoard, chainTable) : null;
   // When the EV pass is on, the main beam stops early so the futures
   // pass has work left inside the same total budget. The reserve is
   // converted from its ms denomination (TUNE.evReserveMs, default
@@ -1470,11 +1575,11 @@ function planFromState(st) {
     const ev = evalBoardFull(ctx.board, chainTable);
     roots.push({
       px: pl.px, d: pl.d, res,
-      acc: ctx.value,
+      acc: ctx.value - tornPenalty(pl),
       board: ctx.board,
       dead: isDead(ctx.board),
       key: pl.px + ',' + pl.d,
-      rank: ctx.value + ev.value,
+      rank: ctx.value - tornPenalty(pl) + ev.value,
       vc: ev.vc,
       pot: ev.pot,
       spawnH: ev.spawnH,
@@ -1526,8 +1631,7 @@ function planFromState(st) {
         if ((expansions & 15) === 0 && (WORK_LEFT <= mainFloor || Date.now() > WALL_DEADLINE)) { aborted = true; break; }
         const res = resolve(pl.placed, chainTable, 4);
         const acc = s.acc + fireGeneric(res, rate, st.fever, st.req, s.pot, quiet, s.spawnH, depth, st.oppEval) * discount;
-        let sig = '';
-        for (let i = 0; i < 160; i++) sig += res.board[i];
+        const sig = boardSig(res.board);
         const terminal = !!(st.fever && res.chains > 0 && (res.chains >= st.req || res.allClear));
         const mapKey = terminal ? sig + 'T' : sig;
         const prev = nextMap.get(mapKey);
@@ -1776,7 +1880,7 @@ if (typeof module !== 'undefined' && module.exports) {
     parseBoard, parseInts, parseQueue, decodeBonus, rateAt,
     heightsOf, isDead, findGroups, resolve, pieceCells, applyCells,
     placements, humanReachable, dropOjama, virtualChains, potential1, potential2, tailLinkValue, gtrScore, evalBoard, evalBoardFull, fireGeneric,
-    normalRootValue, feverRootValue, absorbCap, wasteFirePenalty, parseOppBoard, evalOpponent, planFromState, stateFromArgs,
+    normalRootValue, feverRootValue, absorbCap, wasteFirePenalty, parseOppBoard, evalOpponent, oppEvalCached, isKillFire, tornPenalty, planFromState, stateFromArgs,
     planFromArgs, SHAPES, AXIS_INDEX, groupBonus, colorBonus,
     PLAN_BUDGET_MS, BEAM_WIDTH, MAX_PIECES,
   };
