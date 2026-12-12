@@ -1271,6 +1271,14 @@ function fireGeneric(res, rate, fever, req, parentPot, quiet, parentSpawnH, dept
     const f = (parentSpawnH == null || parentSpawnH < 8) ? 1 : 0;
     v -= (11 - res.chains) * 800 * f;
   }
+  // v10e mid-chain discipline: 3-7 chain voluntary fires are held
+  // and built toward 8+ while there is room (emergency spawnH>=9,
+  // dying opponent, all-clear and ojama digging exempt).
+  if (quiet && res.chains >= 3 && res.chains < 8 && !res.allClear && res.erasedOjama === 0
+      && !(oppEval && oppEval.dying)) {
+    const mf = (parentSpawnH == null || parentSpawnH < 8) ? 1 : (parentSpawnH === 8 ? 0.5 : 0);
+    v -= (8 - res.chains) * 600 * mf;
+  }
   v -= wasteFirePenalty(res, quiet, parentSpawnH, !!(oppEval && oppEval.dying), parentBoard, parentPot);
   if (oppEval && oppEval.threat && res.chains >= 3 && gen >= 6) v += 400;
   if (oppEval && oppEval.dying && res.chains >= 1 && res.chains <= 2) {
@@ -1366,6 +1374,20 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
       } else {
         v += gen * 6 + 250 + (spawnHeightOf(st.board) >= 8 ? 250 : 0)
           + (st.oppEval && st.oppEval.threat ? 400 : 0); // partial counter vs threat
+      }
+      // v10e: absorbable incoming does not excuse firing 3-7 chains
+      // at the root either (offset bonus above otherwise made mid
+      // fires win in battle training). Exempt when absorbing would
+      // be dangerous, choke is high, opponent dying, digging/all-clear.
+      {
+        const sh0 = spawnHeightOf(st.board);
+        const absorbB = dropOjama(st.board, incomingEff);
+        const absorbDanger = isDead(absorbB) || spawnHeightOf(absorbB) >= 10;
+        if (res.chains >= 3 && res.chains < 8 && !res.allClear && res.erasedOjama === 0
+            && sh0 < 9 && !absorbDanger && incoming <= Math.min(12, absorbCap(st.board))
+            && !(st.oppEval && st.oppEval.dying)) {
+          v -= (8 - res.chains) * 800 * (sh0 === 8 ? 0.5 : 1);
+        }
       }
       // gauge: +1 per chain step while warnings remain (engine rule)
       let cum = 0;
@@ -1681,7 +1703,13 @@ function planFromState(st) {
     else bestByRoot.set(r.key, r.rank);
   }
   let lastDepthBest = new Map();
-  const quiet = !st.fever && incoming === 0;
+  // v10e: an absorbable hit does not excuse a mid-chain fire.
+  // In battle training warnings are almost always present, so
+  // incoming===0 rarely held and the quiet discipline never
+  // applied live (Hakuho: avg 5-7 chains, no 8+). Treat incoming
+  // within absorbCap as quiet for discipline purposes; a lethal
+  // or unabsorbable hit still exempts offset/counter fires.
+  const quiet = !st.fever && (incoming === 0 || incoming <= Math.min(12, absorbCap(st.board)));
 
   // Beam search over the remaining queue.
   let beam = roots.map(r => ({ board: r.board, acc: r.acc, rootKey: r.key, vc: r.vc, pot: r.pot, spawnH: r.spawnH, terminal: r.terminal }));
