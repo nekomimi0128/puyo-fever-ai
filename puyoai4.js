@@ -170,6 +170,27 @@
  * potential1 to already exceed the fire (a seed board's potential
  * is normally exactly req, so the old gate almost never fired).
  *
+ * v11d (Hakuho 2026-12-12): rotation axes '3' and '4' exist in
+ * the engine separately from 't' (22-puyo) and 'n' (dekapuyo) —
+ * proc 「回転軸ごと座標」 branches on type 1/2/3/4/t/n. The
+ * planner only knew 1/2/t/n, and parseQueue silently DROPPED a
+ * piece whose axis was '3'/'4', shifting every later queue piece
+ * one slot earlier (the bridge would then execute the plan for
+ * the wrong tsuno). SHAPES now carries '3'/'4' transcribed from
+ * the engine proc formulas exactly, including its d=1 quirk:
+ * the cell-4/cell-3 offset indexes puyo_角度別座標 with
+ * mod(d-1,4) and no +1, so at d=1 the index is 0, Scratch list
+ * item 0 is empty (=0 offset), and two cell pairs overlap in one
+ * column. That is what the engine itself does today, so the
+ * planner models it as-is (applyCells stacks the overlapped
+ * cells, matching the engine's per-cell falling-puyo lock);
+ * if the engine index is ever fixed to wrap 0->4, these two
+ * d=1 rows must be revisited. In the shipped sb3 no tsuno type
+ * maps to '3'/'4' yet (ツモタイプごと回転軸: 1120->2, 1102->2,
+ * 1200->1, 1202->2, 1122->t, 1111->n; character tsuno data uses
+ * only 1200/1102/1202/1122/1111), so existing play is unchanged;
+ * this is purely closing the drop-on-unknown-axis hole.
+ * Evaluation/search otherwise unchanged from v11c.
  * v11c (Hakuho 2026-12-12): key-input bridge order. A 3-puyo
  * (axis '2') placement at px=6, d=2/3 is legal and reachable —
  * its cells occupy columns 5-6 — but only if the piece rotates
@@ -191,7 +212,8 @@
  *    Playable: x 1..6, y 1..19. Values: 0 empty, 2..5 colors, 7 ojama.
  *  - Choke cells: (3,12) and (4,12) — board indices 99 and 100.
  *  - Tsuno: 4-char code (digits are cell colors, 0 = no cell) + axis
- *    ('1','2','t','n'); placement = axis column px (1..6) + rotation d (0..3),
+ *    ('1','2','3','4','t','n'); placement = puyo_x column px (1..6)
+ *    + rotation d (0..3),
  *    resolved through the engine's 2x2 shape table (SHAPES below).
  *  - Chain resolution: groups of >=4 same color (4-connected) clear;
  *    adjacent ojama are swept. Score per step =
@@ -222,9 +244,15 @@ function colorBonus(nColors) {
   return COLOR_BONUS_LIST[Math.min(nColors, COLOR_BONUS_LIST.length) - 1];
 }
 
-// Shape table: SHAPES[axisIndex][d] = [[dx,dy] x4] for code digits k=1..4.
-// axisIndex: '1'->0, '2'->1, 't'->2, 'n'->3. Transcribed from the engine's
-// A2 shape table used by v2/v3 (itself mirroring the simulator).
+// Shape table: SHAPES[axisIndex][d] = [[dx,dy] x4] for code digits k=1..4,
+// dx relative to puyo_x. axisIndex: '1'->0, '2'->1, 't'->2, 'n'->3,
+// '3'->4, '4'->5 (appended so the existing indices do not move).
+// '1'/'2'/'t'/'n' transcribed from the engine's A2 shape table used by
+// v2/v3 (itself mirroring the simulator) and verified against the
+// engine proc 「回転軸ごと座標」 formulas (axis_verify.mjs). '3'/'4'
+// (v11d) transcribed from that proc directly: the pivot cell (3 resp.
+// 4) sits at puyo_x+1, and the d=1 rows keep the engine's index-0
+// overlap quirk described in the v11d header note.
 const SHAPES = [
   // axis '1'
   [
@@ -254,8 +282,22 @@ const SHAPES = [
     [[0, 0], [0, 1], [1, 0], [1, 1]],
     [[0, 0], [0, 1], [1, 0], [1, 1]],
   ],
+  // axis '3' (pivot = cell 3 at puyo_x+1; d=1 overlaps, engine quirk)
+  [
+    [[2, -1], [2, 0], [1, 0], [1, -1]],
+    [[1, -1], [1, -1], [1, 0], [1, 0]],
+    [[0, 1], [0, 0], [1, 0], [1, 1]],
+    [[2, 1], [1, 1], [1, 0], [2, 0]],
+  ],
+  // axis '4' (pivot = cell 4 at puyo_x+1; d=1 overlaps, engine quirk)
+  [
+    [[2, -1], [2, 0], [1, -1], [1, 0]],
+    [[1, -1], [1, -1], [1, 0], [1, 0]],
+    [[0, 1], [0, 0], [1, 1], [1, 0]],
+    [[2, 1], [1, 1], [2, 0], [1, 0]],
+  ],
 ];
-const AXIS_INDEX = { '1': 0, '2': 1, 't': 2, 'n': 3 };
+const AXIS_INDEX = { '1': 0, '2': 1, 't': 2, 'n': 3, '3': 4, '4': 5 };
 
 // Search tuning.
 const PLAN_BUDGET_MS = 187.5;    // reference budget (ms) the work budget is calibrated from; 187.5 * 2400 = 450,000 units (v10d: the v10b cut to 360k measurably cost chains/survival in same-seed bench — max 10/9/5, 869 moves vs 12/9/12, 1162 moves at 450k — so the budget cut is reverted; memoisation/cache lightening stays)
