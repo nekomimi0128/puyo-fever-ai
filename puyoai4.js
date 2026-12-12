@@ -82,6 +82,22 @@
  * fires and only absorb within a safely non-lethal range — the
  * absorb gate tightens (spawn height and cap fraction) and the
  * absorb bonus halves, while offset and harassment bonuses rise.
+ * v10f (Hakuho live verdict on v10d/v10e, 2026-12-12): tokoton
+ * (no warnings) still averaged 5-7 chains with none >= 8, and
+ * fever seeds were not extended. Two causes found in code:
+ * (1) Fire value included gen*5 with gen = score/rate; the rate
+ * falls 120 -> 1 as a match runs long, so late in a tokoton run
+ * any mid-chain fire's gen term exploded and swamped the fixed
+ * quiet-shaping penalties (bench never saw it: elapsed pinned 0,
+ * rate 120). Gen-derived value terms are now capped, so the
+ * discipline scale is rate-invariant. (2) Fever-fired terminal
+ * states were still expanded in the main beam (only extendLine
+ * skipped them), so firing a seed immediately kept accruing
+ * invented post-fire value and no build-then-extend line could
+ * beat it. Terminal states are now carried through the beam
+ * unexpanded. The fever hold discount also no longer requires
+ * potential1 to already exceed the fire (a seed board's potential
+ * is normally exactly req, so the old gate almost never fired).
  *
  * All heavy work (engine-faithful simulation + beam search + evaluation)
  * lives here in JavaScript. The Scratch side is a thin bridge in the AI
@@ -1239,10 +1255,18 @@ function wasteFirePenalty(res, quiet, parentSpawnH, oppDying, parentBoard, paren
 // real chain potential of the board the piece was placed on: firing
 // far below the built potential wastes the build (same discipline as
 // the root rule), completing it is rewarded.
+// Gen-derived value must be capped (v10f): gen = score/rate and the
+// rate falls to 1 late in a match, so an uncapped gen term grows
+// ~100x and drowns every fixed shaping penalty — mid chains then
+// always look worth firing in long tokoton runs. Cap at a level a
+// solid chain reaches at the initial rate; real ojama counts still
+// drive offset/kill logic separately.
+function genValue(gen, w) { return Math.min(gen, 48) * w; }
+
 function fireGeneric(res, rate, fever, req, parentPot, quiet, parentSpawnH, depth, oppEval, parentBoard) {
   if (res.chains <= 0) return 0;
   const gen = Math.floor(res.score / rate);
-  let v = res.chains * res.chains * 60 + gen * 5 + res.erasedOjama * 9;
+  let v = res.chains * res.chains * 60 + genValue(gen, 5) + res.erasedOjama * 9;
   v += allClearAimValue(res, fever, req, depth);
   if (fever && !res.allClear && res.chains < req) v -= 3000 + (req - res.chains) * 2500; // graded seed waste
   if (fever && req != null && (res.chains >= req || res.allClear)) {
@@ -1353,7 +1377,7 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
   const projRate = st.rateProj != null && st.rateProj >= 1 ? st.rateProj : rate;
   const incomingEff = Math.ceil(incoming * rate / projRate);
   if (res.chains > 0) {
-    v += res.chains * res.chains * 60 + gen * 5 + res.erasedOjama * 9;
+    v += res.chains * res.chains * 60 + genValue(gen, 5) + res.erasedOjama * 9;
     v += allClearAimValue(res, false, null);
     if (res.allClear) v += 300; // + fever-time stock (+5s) small value
     if (incoming > 0) {
@@ -1364,7 +1388,7 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
         // the hit and kept building.
         const absorbBoard = dropOjama(st.board, incomingEff);
         const absorbSpawnH = isDead(absorbBoard) ? 19 : spawnHeightOf(absorbBoard);
-        let bonus = 1200 + gen * 6;
+        let bonus = 1200 + genValue(gen, 6);
         if (absorbSpawnH >= 12) bonus += 2500; // offset or (nearly) die
         else if (absorbSpawnH >= 9) bonus += 800;
         // Opponent about to fire a big chain: offsetting now also
@@ -1372,7 +1396,7 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
         if (st.oppEval && st.oppEval.threat) bonus += 800;
         v += bonus;
       } else {
-        v += gen * 6 + 250 + (spawnHeightOf(st.board) >= 8 ? 250 : 0)
+        v += genValue(gen, 6) + 250 + (spawnHeightOf(st.board) >= 8 ? 250 : 0)
           + (st.oppEval && st.oppEval.threat ? 400 : 0); // partial counter vs threat
       }
       // v10e: absorbable incoming does not excuse firing 3-7 chains
@@ -1415,7 +1439,7 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
       // v10 opponent reading (vs mode only; st.oppEval is null in
       // solo modes, so this whole block is inert there).
       if (opp && opp.dying && res.chains >= 1 && res.chains <= 2) {
-        v += 2500 + gen * 30; // finishing fire: ojama now can end it
+        v += 2500 + genValue(gen, 30); // finishing fire: ojama now can end it
         if (isKillFire(res)) v += 2500; // aim for the same-colour double erase
       }
       if (opp && opp.threat && res.chains >= 3 && gen >= 6) {
@@ -1478,9 +1502,15 @@ function feverRootValue(res, st, rate, incoming, chainTable) {
       // Hold incentive: with fever time left and a reachable
       // extension above what this fire achieves, firing a low
       // seed now is discounted by the extension forgone.
-      if (!res.allClear && st.req <= 6 && st.remain >= 8 && chainTable && st.board) {
-        const pot = rootPotential(st, chainTable);
-        if (pot > res.chains + 1) v -= Math.min(12000, (pot - res.chains) * 1500);
+      if (!res.allClear && st.req <= 8 && st.remain >= 8 && excess === 0) {
+        // Firing a low seed exactly at requirement while time
+        // remains forgoes the extension a build move could add.
+        // The old gate required potential1 > chains+1, but a seed
+        // board's one-drop potential is normally exactly req, so
+        // it almost never fired (v10f). Discount by the extension
+        // value at stake instead; all-clear and already-extended
+        // fires are exempt above.
+        v -= st.req <= 6 ? 7000 : 4000;
       }
     } else if (incoming > 0) {
       // Fever-side danger: clearing at all prevents the drop — defense
@@ -1495,7 +1525,7 @@ function feverRootValue(res, st, rate, incoming, chainTable) {
       v += allClearAimValue(res, true, st.req); // v9: sub-req fires can still aim at all-clear
     }
     const surplus = Math.max(0, gen - layers); // two-layer offset first
-    v += surplus * 10;
+    v += genValue(surplus, 10);
     v += res.erasedOjama * 9;
     if (st.remain <= 4 && !success) v -= 8000;
   } else {
@@ -1595,6 +1625,7 @@ function extendLine(seed, pieces, chainTable, rate, fever, req, quiet) {
     if (nextMap.size === 0) break;
     const arr = Array.from(nextMap.values());
     for (const s of arr) {
+      if (s.terminal && s.rank != null) continue; // carried fever-fire rank stands (v10f)
       const ev = evalBoardFull(s.board, chainTable);
       s.pot = ev.pot;
       s.spawnH = ev.spawnH;
@@ -1722,6 +1753,20 @@ function planFromState(st) {
     const nextMap = new Map(); // board signature -> state (best acc kept)
     let aborted = false;
     for (const s of beam) {
+      if (s.terminal) {
+        // v10f: fever-fired states are terminal in the main beam
+        // too (only extendLine skipped them before). Expanding the
+        // post-fire board invented moves on a board the next seed
+        // replaces, inflating fire-now lines past any extension.
+        // Carry the state through at its rank so the deepest-depth
+        // snapshot still compares it against build lines.
+        const sig = boardSig(s.board) + 'T';
+        const prevT = nextMap.get(sig);
+        if (!prevT || s.acc > prevT.acc) {
+          nextMap.set(sig, { board: s.board, acc: s.acc, rootKey: s.rootKey, vc: s.vc, pot: s.pot, spawnH: s.spawnH, terminal: true, rank: s.rank });
+        }
+        continue;
+      }
       if (isDead(s.board)) continue; // v7 fix 1: dead boards are terminal — never expanded
       for (const pl of placements(s.board, piece)) {
         expansions++;
