@@ -170,6 +170,17 @@
  * potential1 to already exceed the fire (a seed board's potential
  * is normally exactly req, so the old gate almost never fired).
  *
+ * v11e (Hakuho engine update 2026-12-12): planner/evaluation
+ * unchanged from v11d. The sb3 base is Hakuho's updated engine
+ * (AI思考 mode + AI思考OK handshake in ゲーム処理, debug
+ * currentboard/currentpuyo lines in A2計画). That sb3 still
+ * pointed puyoai4 at the ChatGPT v11b extension and its key
+ * bridge slid horizontally before rotating (with a
+ * rotate-when-blocked helper and no trial cap); v11e repoints
+ * the extension here and restores the v11c bridge order
+ * (rotate -> slide -> drop, 20-pulse cap) inside the new
+ * AI思考OK handshake. Axes '3'/'4' are still unused by any
+ * tsuno type in the updated engine.
  * v11d (Hakuho 2026-12-12): rotation axes '3' and '4' exist in
  * the engine separately from 't' (22-puyo) and 'n' (dekapuyo) —
  * proc 「回転軸ごと座標」 branches on type 1/2/3/4/t/n. The
