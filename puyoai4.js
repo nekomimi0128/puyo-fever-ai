@@ -103,6 +103,17 @@
  * the exemption now needs >=2 chains (actual all-clear still
  * exempt). (4) Fever low-seed extension bonus/hold discount
  * raised (target: 5-seed extended to 8-9).
+ * v10i (Hakuho 2026-12-12): a visible 5-chain was fired as if
+ * optimal although the quiet arithmetic is negative. Instrumented
+ * self-play (elapsed=400, 3 games): 68/78 mid-chain (3-7) fires
+ * were at spawnH >= 8, where the root target dropped to pot and
+ * the penalty scaled by 0.15, so firing at pot was penalty-free.
+ * Root discipline now keeps target 11 with a height-graded factor
+ * (1 / 0.5 / 0.3 / 0.15 at spawnH <8 / 8 / 9 / 10+) and gains the
+ * beam's mid-chain term; beam exemption unchanged (v10d survival).
+ * Also adds a debug breakdown: last plan's evaluation lines via
+ * the 'debugline' reporter into a TurboWarp list (AIデバッグ);
+ * plan's "x,d" return is unchanged.
  * Absorb/counter balance (Hakuho 2026-12-11): when the opponent
  * holds a big chain potential (threat), prefer offset/counter
  * fires and only absorb within a safely non-lethal range — the
@@ -270,6 +281,13 @@ let WALL_DEADLINE = Infinity;
 // Active only while planFromState runs (null otherwise); the chain
 // table is fixed within a call, so cached results stay exact.
 let EVAL_CACHE = null;
+
+// v10i debug log (Hakuho request): evaluation breakdown of the most
+// recent plan, one short line per entry, read back through the
+// 'debugline' reporter into a TurboWarp list. Purely observational:
+// nothing in the search reads it, and plan's "x,d" return is unchanged.
+let LAST_DEBUG_LINES = [];
+function getDebugLines() { return LAST_DEBUG_LINES.slice(); }
 function boardSig(b) {
   return String.fromCharCode.apply(null, b);
 }
@@ -1453,14 +1471,30 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
     } else {
       const pot = rootPotential(st, chainTable);
       const sh = spawnHeightOf(st.board);
-      // Demand: the board's real potential, and at least a 10-chain
+      // Demand: the board's real potential, and at least an 11-chain
       // while there is still room to keep building.
-      const target = sh < 8 ? Math.max(pot, 11) : pot;
+      // v10i (Hakuho: a visible 5-chain is fired as if optimal):
+      // instrumented self-play showed 68/78 mid-chain (3-7) fires
+      // happened at spawnH >= 8, where the old rule dropped the
+      // target to pot and scaled the penalty by 0.15 — firing at
+      // pot was then penalty-free and chains^2*100 + all-clear-aim
+      // shaping made the root acc solidly positive. But spawnH 8-9
+      // is the normal height of a big build, not an emergency.
+      // Keep target 11 and grade the factor by height instead:
+      // full below 8, half at 8, 0.3 at 9, 0.15 at 10+ (where the
+      // emergency bonus below takes over). Root only — the beam's
+      // spawnH>=8 exemption stays, since v10d measured beam
+      // discipline there killing survival.
+      const target = Math.max(pot, 11);
+      const discF = sh < 8 ? 1 : sh === 8 ? 0.5 : sh === 9 ? 0.3 : 0.15;
       if (res.chains < target) {
-        // v10d: stronger shaping (650/chain, target 11) — v10c
-        // fired mostly 4-8 chains and never reached 10 in live
-        // play; mid chains in a quiet position are held and built.
-        v -= (target - res.chains) * 650 * (sh >= 8 ? 0.15 : 1);
+        v -= (target - res.chains) * 650 * discF;
+      }
+      // Mid-chain root discipline, mirroring the beam's v10e term
+      // (the root previously had none in quiet positions).
+      if (res.chains >= 3 && res.chains < 8 && !res.allClear && res.erasedOjama === 0
+          && !(st.oppEval && st.oppEval.dying)) {
+        v -= (8 - res.chains) * 600 * discF;
       }
       const opp = st.oppEval || null;
       v -= wasteFirePenalty(res, true, sh, !!(opp && opp.dying), st.board, pot);
@@ -1931,6 +1965,44 @@ function planFromState(st) {
     }
   }
   if (!bestKey) { WORK_LEFT = Infinity; WALL_DEADLINE = Infinity; EVAL_CACHE = null; return null; }
+  // v10i debug breakdown (observational only). finalVal is the value
+  // the root was actually compared by (deepest-depth snapshot, or the
+  // best-any-depth fallback when pruned from the final beam).
+  try {
+    const r0 = n => Math.round(n);
+    const valOfRoot = r => {
+      let v = lastDepthBest.get(r.key);
+      if (v == null) v = bestByRoot.get(r.key);
+      return v;
+    };
+    const h0 = heightsOf(st.board);
+    const spawnH0 = Math.max(h0[3], h0[4]);
+    const pot0 = rootPotential(st, chainTable);
+    const lines = [];
+    lines.push(`fever=${st.fever ? 1 : 0} req=${st.req} quiet=${quiet ? 1 : 0} incoming=${incoming} spawnH=${spawnH0} pot=${pot0} elapsed=${st.elapsed || 0} rate=${rate} queue=${queue.length}`);
+    const bc = bestKey.res;
+    lines.push(`chosen x=${bestKey.px} d=${bestKey.d} chains=${bc.chains} score=${bc.score} acc=${r0(bestKey.acc)} rootRank=${r0(bestKey.rank)} finalVal=${r0(bestVal)} potPost=${bestKey.pot} spawnHPost=${bestKey.spawnH}`);
+    if (bc.chains > 0 && !st.fever) {
+      const target = Math.max(pot0, 11);
+      const discF = spawnH0 < 8 ? 1 : spawnH0 === 8 ? 0.5 : spawnH0 === 9 ? 0.3 : 0.15;
+      const targetPen = incoming === 0 && bc.chains < target
+        ? (target - bc.chains) * 650 * discF : 0;
+      lines.push(`fire chains^2*100=${bc.chains * bc.chains * 100} targetPen=-${r0(targetPen)} wastePen=-${r0(wasteFirePenalty(bc, quiet, spawnH0, !!(st.oppEval && st.oppEval.dying), st.board, pot0))} allClearAim=${r0(allClearAimValue(bc, false, null))} erasedOjama=${bc.erasedOjama}`);
+    }
+    const sorted = roots.slice().sort((a, z) => valOfRoot(z) - valOfRoot(a));
+    for (const r of sorted.slice(0, 5)) {
+      lines.push(`root x=${r.px} d=${r.d} chains=${r.res.chains} acc=${r0(r.acc)} rootRank=${r0(r.rank)} finalVal=${r0(valOfRoot(r))}${r.key === bestKey.key ? ' <=chosen' : ''}`);
+    }
+    const bestBuild = sorted.find(r => r.res.chains === 0);
+    if (bestBuild && bestBuild.key !== bestKey.key) {
+      lines.push(`bestBuild x=${bestBuild.px} d=${bestBuild.d} acc=${r0(bestBuild.acc)} rootRank=${r0(bestBuild.rank)} finalVal=${r0(valOfRoot(bestBuild))} potPost=${bestBuild.pot}`);
+    }
+    const bestFire = sorted.find(r => r.res.chains > 0);
+    if (bestFire && bestFire.key !== bestKey.key) {
+      lines.push(`bestFire x=${bestFire.px} d=${bestFire.d} chains=${bestFire.res.chains} acc=${r0(bestFire.acc)} rootRank=${r0(bestFire.rank)} finalVal=${r0(valOfRoot(bestFire))}`);
+    }
+    LAST_DEBUG_LINES = lines;
+  } catch (e) { /* debug capture must never break planning */ }
   const out = {
     x: bestKey.px,
     d: bestKey.d,
@@ -2055,6 +2127,16 @@ class PuyoAIV4 {
             GAMEMODE: { type: Scratch.ArgumentType.STRING, defaultValue: '' },
           },
         },
+        {
+          // v10i: nth line (1-based) of the last plan's evaluation
+          // breakdown, for display in a TurboWarp list. '' past the end.
+          opcode: 'debugline',
+          blockType: Scratch.BlockType.REPORTER,
+          text: 'AI debug line [N]',
+          arguments: {
+            N: { type: Scratch.ArgumentType.NUMBER, defaultValue: 1 },
+          },
+        },
       ],
     };
   }
@@ -2065,6 +2147,11 @@ class PuyoAIV4 {
     } catch (e) {
       return '';
     }
+  }
+
+  debugline(args) {
+    const n = Math.floor(Number(args.N)) - 1;
+    return (n >= 0 && n < LAST_DEBUG_LINES.length) ? LAST_DEBUG_LINES[n] : '';
   }
 }
 
@@ -2078,7 +2165,7 @@ if (typeof module !== 'undefined' && module.exports) {
     heightsOf, isDead, findGroups, resolve, pieceCells, applyCells,
     placements, humanReachable, dropOjama, virtualChains, potential1, potential2, tailLinkValue, gtrScore, evalBoard, evalBoardFull, fireGeneric,
     normalRootValue, feverRootValue, absorbCap, wasteFirePenalty, emergencyDigFactor, parseOppBoard, evalOpponent, oppEvalCached, isKillFire, tornPenalty, planFromState, stateFromArgs,
-    planFromArgs, SHAPES, AXIS_INDEX, groupBonus, colorBonus,
+    planFromArgs, getDebugLines, SHAPES, AXIS_INDEX, groupBonus, colorBonus,
     PLAN_BUDGET_MS, BEAM_WIDTH, MAX_PIECES,
   };
 }
