@@ -1231,8 +1231,35 @@ function evalBoardFullUncached(board, chainTable, fever) {
   // Chain-tail links （連鎖尾）: see tailLinkValue — support-weighted,
   // depth-aware (v10k).
   v += tailLinkValue(board, groups);
+  // v11: structure terms were saturated in real play (turn/upper at
+  // cap while pot averaged under 2) — any pile farms bridge points.
+  // Gate them by real potential: a turnaround only counts when the
+  // board actually threatens a chain (kagi/hira foldback serving a
+  // live foundation), not as free points for stacking.
   const struct = structureValue(board, groups);
-  v += struct.turnaround + struct.upper;
+  const structGate = pot <= 2 ? 0.15 : pot === 3 ? 0.4 : pot === 4 ? 0.7 : 1;
+  v += (struct.turnaround + struct.upper) * structGate;
+  // v11: waste puyos (Hakuho: too many puyos not built into the
+  // chain). Isolated singles with no same-colour neighbour within
+  // reach are dead weight; buried or high ones are worse because
+  // they can no longer be connected cheaply. Singles adjacent to a
+  // group of another colour at chain-tail positions are exempt-ish
+  // via the small base weight.
+  {
+    const singles = findGroups(board, 1).filter(g => g.cells.length === 1);
+    for (const g of singles) {
+      const c = g.cells[0], x = c & 7, y = c >> 3;
+      let nearSame = false, buried = false;
+      for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1],[1,1],[-1,1],[1,-1],[-1,-1]]) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 1 || nx > 6 || ny < 1 || ny > 19) continue;
+        if (board[ny * 8 + nx] === g.color) nearSame = true;
+      }
+      if (y < 19 && board[c + 8] !== 0 && board[c + 8] !== g.color) buried = true;
+      if (!nearSame) v -= buried ? 55 : 28;
+      else if (buried) v -= 12;
+    }
+  }
   // GTR foundation template (partial credit for near-miss shapes).
   v += gtrScore(board) * (TUNE.gtrW != null ? TUNE.gtrW : 1);
   // buried seeds: small group with a different color directly above
