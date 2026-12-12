@@ -131,6 +131,23 @@
  * full pot value and spawnH8-level discipline; only crowded tall
  * boards (avg>=7 or <=1 low column, or spawnH>=12) are dangerous.
  * Debug list unchanged.
+ * v10k (Hakuho 2026-12-12): choke-column evaluation only in fever.
+ * Normal play no longer relaxes discipline / grants emergency bonus /
+ * prices danger from columns 3-4 alone (pro play-learning: choke 8-9
+ * is the normal height of a big build); normal danger, discipline
+ * factor, absorb cap and dig exemption use the whole column-height
+ * distribution (average, low-column count, max). Fever board eval
+ * keeps the choke-column terms exactly. Also chain-tail rework:
+ * tail links are weighted by support-group size and stacking depth
+ * (a staircase of supported groups is a real tail extension, flat
+ * piles are not), potential1 breaks chain ties by remainTail, and
+ * remainTail/chi weights rise. All-clear aim unchanged.
+ * Big-chain structure (Hakuho's four elements): foundation =
+ * gtrScore (existing), chain tail = tailLinkValue (above),
+ * turnaround + upper/sandwich = structureValue (new): a bridging
+ * middle layer carrying the chain from foundation level upward
+ * (compact multi-contact bridges score more), and groups sandwiched
+ * between different colours / supported second-floor groups.
  * Absorb/counter balance (Hakuho 2026-12-11): when the opponent
  * holds a big chain potential (threat), prefer offset/counter
  * fires and only absorb within a safely non-lethal range — the
@@ -818,26 +835,103 @@ function virtualChains(board, chainTable) {
 // a cascade link (full credit for a 3-group, partial for a 2-group).
 // Used by evalBoardFull (current board) and by the ama §3.6 remain term
 // (the board a trigger leaves behind).
-function tailLinkValue(board) {
-  const groups = findGroups(board, 2);
+function tailLinkValue(board, groupsIn) {
+  const groups = groupsIn || findGroups(board, 2);
   const cellGroup = new Int16Array(160).fill(-1);
   groups.forEach((g, gi) => { for (const c of g.cells) cellGroup[c] = gi; });
-  let links3 = 0;
-  let links2 = 0;
+  // Support edges: group gi rests on group below (different group,
+  // hence different colour). Edge quality depends on the support
+  // group's size: a 3-group is one puyo from clearing and dropping
+  // the group above into place (full credit); a 2-group may never
+  // clear (partial); a >=4 group clears immediately (near-full).
+  const supports = groups.map(() => new Map()); // gi -> Map(supportGi -> contacts)
   groups.forEach((g, gi) => {
     if (g.cells.length < 2 || g.cells.length > 3) return;
-    let supported = false;
     for (const c of g.cells) {
       if ((c >> 3) <= 1) continue;
       const below = cellGroup[c - 8];
-      if (below >= 0 && below !== gi) { supported = true; break; }
-    }
-    if (supported) {
-      if (g.cells.length === 3) links3++;
-      else links2++;
+      if (below >= 0 && below !== gi) {
+        supports[gi].set(below, (supports[gi].get(below) || 0) + 1);
+      }
     }
   });
-  return links3 * (TUNE.tailW != null ? TUNE.tailW : 120) + links2 * 40;
+  // Stacking depth: how many supported layers sit in a column of
+  // cascade links (g on s on t ...). A deep staircase is a tail
+  // that actually extends the chain; isolated supported groups are
+  // just piles. Interlocked groups can form cycles, hence `seen`.
+  const depthMemo = new Array(groups.length).fill(-1);
+  function depthOf(gi, seen) {
+    if (depthMemo[gi] >= 0) return depthMemo[gi];
+    if (seen.has(gi)) return 0;
+    seen.add(gi);
+    let d = 0;
+    for (const sup of supports[gi].keys()) {
+      const sd = (groups[sup].cells.length >= 2 && groups[sup].cells.length <= 3)
+        ? depthOf(sup, seen) + 1 : 1;
+      if (sd > d) d = sd;
+    }
+    seen.delete(gi);
+    depthMemo[gi] = d;
+    return d;
+  }
+  const w3 = TUNE.tailW != null ? TUNE.tailW : 180;
+  const w2 = TUNE.tail2W != null ? TUNE.tail2W : 70;
+  let v = 0;
+  groups.forEach((g, gi) => {
+    if (g.cells.length < 2 || g.cells.length > 3) return;
+    if (!supports[gi].size) return;
+    let bestFactor = 0, contacts = 0;
+    for (const [sup, n] of supports[gi]) {
+      const sz = groups[sup].cells.length;
+      const f = sz === 3 ? 1 : sz >= 4 ? 0.8 : 0.55;
+      if (f > bestFactor) bestFactor = f;
+      contacts += n;
+    }
+    const base = g.cells.length === 3 ? w3 : w2;
+    v += base * bestFactor * (1 + 0.15 * Math.min(2, contacts - 1));
+    const d = depthOf(gi, new Set());
+    if (d >= 2) v += (g.cells.length === 3 ? 90 : 35) * (d - 1) * (d - 1);
+  });
+  return Math.min(v, TUNE.tailCap != null ? TUNE.tailCap : 1600);
+}
+
+// Big-chain structure elements beyond foundation (gtrScore) and
+// chain tail (tailLinkValue), per Hakuho's decomposition:
+//  - turnaround （折り返し): a middle-layer group that both rests on
+//    a group below and carries a group above — the bridge from
+//    foundation level to the upper floor. Multi-contact bridges are
+//    compact/smooth and extend more easily, so they score more.
+//  - upper / sandwich （上部・挟み込み): a group sandwiched between
+//    different colours below and above, or a supported second-floor
+//    group (lowest cell at row >= 7) filling upper space.
+// Groups of 2-3 only; capped so stacking piles cannot farm it.
+function structureValue(board, groupsIn) {
+  const groups = groupsIn || findGroups(board, 2);
+  const cellGroup = new Int16Array(160).fill(-1);
+  groups.forEach((g, gi) => { for (const c of g.cells) cellGroup[c] = gi; });
+  let turnaround = 0, upper = 0;
+  groups.forEach((g, gi) => {
+    if (g.cells.length < 2 || g.cells.length > 3) return;
+    let belowContacts = 0, aboveContacts = 0, minY = 99;
+    for (const c of g.cells) {
+      const y = c >> 3;
+      if (y < minY) minY = y;
+      if (y > 1) { const b = cellGroup[c - 8]; if (b >= 0 && b !== gi) belowContacts++; }
+      if (y < 19) { const a = cellGroup[c + 8]; if (a >= 0 && a !== gi) aboveContacts++; }
+    }
+    const is3 = g.cells.length === 3;
+    if (belowContacts > 0 && aboveContacts > 0) {
+      // Bridging middle layer = turnaround; also a sandwich.
+      turnaround += (is3 ? 130 : 55) + (belowContacts >= 2 ? 45 : 0) + (aboveContacts >= 2 ? 25 : 0);
+      upper += is3 ? 110 : 45;
+    } else if (belowContacts > 0 && minY >= 7) {
+      upper += is3 ? 70 : 30; // supported second-floor group
+    }
+  });
+  return {
+    turnaround: Math.min(turnaround, TUNE.turnCap != null ? TUNE.turnCap : 650),
+    upper: Math.min(upper, TUNE.upperCap != null ? TUNE.upperCap : 700),
+  };
 }
 
 // ama's get_chi: room to stretch a chain tail beside the trigger
@@ -912,16 +1006,21 @@ function potential1(board, chainTable, stopAt) {
       const nb = board.slice();
       nb[rest] = color;
       const res = resolve(nb, chainTable, 4);
-      if (res.chains > best) {
-        best = res.chains;
-        if (stopAt != null && best >= stopAt) return { pot: best, erased: res.erasedTotal, remainTail: 0, chi: 0 };
-        bestErased = res.erasedTotal;
+      if (res.chains > best || (res.chains === best && best > 0)) {
         // ama §3.6: score what the trigger leaves behind, not just the
         // chain itself — remain-field links (the seed of the next
         // chain) and the room beside the trigger to grow a tail.
-        // Computed only on improvement, so the extra passes stay rare.
-        bestRemainTail = tailLinkValue(res.board);
-        bestChi = chiRoom(nb, x);
+        // v10k: chain-count ties are broken by remainTail (previously
+        // the first trigger found won, so a same-chain trigger leaving
+        // a real tail scored the same as one leaving rubble).
+        const rt = tailLinkValue(res.board);
+        if (res.chains > best || rt > bestRemainTail) {
+          best = res.chains;
+          if (stopAt != null && best >= stopAt) return { pot: best, erased: res.erasedTotal, remainTail: 0, chi: 0 };
+          bestErased = res.erasedTotal;
+          bestRemainTail = rt;
+          bestChi = chiRoom(nb, x);
+        }
       }
       // NOTE: a 2-puyo (pair) trigger variant was tried and measured
       // WORSE (reach10 4/8 -> 1/8 over matched seeds): crediting every
@@ -987,23 +1086,52 @@ function potential2(board, chainTable) {
   return best;
 }
 
+// Whole-field height distribution (v10k, Hakuho: choke-column
+// evaluation only in fever). Normal play judges danger from all six
+// columns: average height, how many columns are still low (<=7, room
+// to build), and the tallest column. Pro play-learning (2026-12-12):
+// choke columns at 8-9 with pot 8-12 is a normal big build, so
+// columns 3-4 alone must not relax discipline or price danger.
+// crowded: the field as a whole is filling up. discF: discipline
+// factor for quiet-fire penalties — full while there is room,
+// relaxing only when the whole field is crowded.
+function fieldOf(board) {
+  const h = heightsOf(board);
+  let total = 0, lowCols = 0, maxH = 0, highCols = 0;
+  for (let x = 1; x <= 6; x++) {
+    total += h[x];
+    if (h[x] <= 7) lowCols++;
+    if (h[x] >= 10) highCols++;
+    if (h[x] > maxH) maxH = h[x];
+  }
+  const avgH = total / 6;
+  const crowded = avgH >= 8.5 || (avgH >= 7.5 && lowCols <= 1)
+    || (maxH >= 12 && avgH >= 7) || highCols >= 4;
+  const roomy = avgH <= 7 && lowCols >= 2;
+  let discF = avgH <= 7 ? 1 : avgH <= 7.8 ? 0.7 : avgH <= 8.5 ? 0.45 : 0.15;
+  if (lowCols >= 3 && avgH < 9) discF = Math.max(discF, 0.7);
+  if (lowCols === 0) discF = Math.min(discF, 0.3);
+  return { h, avgH, lowCols, maxH, highCols, crowded, roomy, discF,
+           spawnH: Math.max(h[3], h[4]) };
+}
+
 // Static board evaluation (higher = better). Mirrors the v2/v3 evaluation
 // terms (connectivity, buried seeds, height shape, ojama) plus the
 // threshold-3 virtual-chain potential used by v3.
 // Returns {value, vc} so callers can reuse the virtual-chain count.
-function evalBoardFull(board, chainTable) {
+function evalBoardFull(board, chainTable, fever) {
   let cacheKey = null;
   if (EVAL_CACHE) {
-    cacheKey = boardSig(board);
+    cacheKey = (fever ? 'F' : 'N') + boardSig(board);
     const hit = EVAL_CACHE.get(cacheKey);
     if (hit) return hit;
   }
-  const out = evalBoardFullUncached(board, chainTable);
+  const out = evalBoardFullUncached(board, chainTable, fever);
   if (EVAL_CACHE) EVAL_CACHE.set(cacheKey, out);
   return out;
 }
 
-function evalBoardFullUncached(board, chainTable) {
+function evalBoardFullUncached(board, chainTable, fever) {
   // Per-computation work charge. Charged here, not in the caching
   // wrapper: a cache hit reuses an already-paid result and is free.
   if (WORK_LEFT !== Infinity) WORK_LEFT -= COST_EVAL;
@@ -1011,13 +1139,17 @@ function evalBoardFullUncached(board, chainTable) {
   const h = heightsOf(board);
   let v = 0;
   const spawnH = Math.max(h[3], h[4]);
-  // v10j danger from all columns (see dangerOf): a safe tall board
-  // (low average, several low columns) must not be priced as dying.
-  let _tot = 0, _low = 0;
-  for (let x = 1; x <= 6; x++) { _tot += h[x]; if (h[x] <= 7) _low++; }
-  const _avgH = _tot / 6;
-  const dangerous = spawnH >= 12 || (spawnH >= 10 && (_avgH >= 7 || _low <= 1));
-  const safeTall = spawnH >= 9 && _avgH <= 6.5 && _low >= 3;
+  // v10k: choke-column danger only in fever (Hakuho). Fever keeps
+  // the v10j choke terms; normal play prices danger from the whole
+  // column distribution (fieldOf) — choke 8-9 alone is a normal
+  // big-build height and must not discount the potential.
+  const field = fieldOf(board);
+  const dangerous = fever
+    ? (spawnH >= 12 || (spawnH >= 10 && (field.avgH >= 7 || field.lowCols <= 1)))
+    : field.crowded;
+  const safeTall = fever
+    ? (spawnH >= 9 && field.avgH <= 6.5 && field.lowCols >= 3)
+    : field.roomy;
   const potScale = dangerous ? 0.4 : 1;
   // Real potential (one perfect trigger puyo) is the primary term: the
   // threshold-3 virtual count alone wildly overrates boards of loose
@@ -1035,8 +1167,16 @@ function evalBoardFullUncached(board, chainTable) {
   // its choke height is filling up without growing the chain; it
   // ends in forced mid fires/digs (log: spawnH 8-11 at pot 5-7).
   // Legit big builds (pot close to height) are not priced.
-  if (spawnH >= 8) {
-    const deficit = spawnH - pot;
+  if (fever) {
+    if (spawnH >= 8) {
+      const deficit = spawnH - pot;
+      if (deficit > 2) v -= (deficit - 2) * (TUNE.deficitW != null ? TUNE.deficitW : 300) * (safeTall ? 0.5 : 1);
+    }
+  } else if (field.avgH >= 6) {
+    // Normal: fill level (average height + 2) lagging potential.
+    // A pro pot-10 board sits at avgH ~8.1 (no deficit); pot 5 at
+    // avgH 7 is filling without growing and is priced.
+    const deficit = (field.avgH + 2) - pot;
     if (deficit > 2) v -= (deficit - 2) * (TUNE.deficitW != null ? TUNE.deficitW : 300) * (safeTall ? 0.5 : 1);
   }
   v += potInfo.erased * (TUNE.potErasedW != null ? TUNE.potErasedW : 6);
@@ -1045,8 +1185,8 @@ function evalBoardFullUncached(board, chainTable) {
   // level) and the tail-extension room beside the trigger column.
   // Both reuse work potential1 already paid for. Small shaping
   // weights; TUNE.remainTailW / TUNE.chiW = 0 disables for A/B.
-  v += potInfo.remainTail * (TUNE.remainTailW != null ? TUNE.remainTailW : 1); // v10h: second-chain seed counts in full
-  v += potInfo.chi * (TUNE.chiW != null ? TUNE.chiW : 12);
+  v += potInfo.remainTail * (TUNE.remainTailW != null ? TUNE.remainTailW : 1.5); // v10k: remain tail weighted up (was 1)
+  v += potInfo.chi * (TUNE.chiW != null ? TUNE.chiW : 30); // v10k: tail-extension room (was 12)
   // ama §3.1 (v5 item 2): bounded multi-drop quiescence. Only the
   // excess over potential1 is credited, at potential1's rate, and
   // potential2's eff already charges the key puyos consumed — so a
@@ -1072,9 +1212,14 @@ function evalBoardFullUncached(board, chainTable) {
     vc = vcRes.chains;
     vcErased = vcRes.erasedTotal;
   }
-  v += vc * (TUNE.vcW != null ? TUNE.vcW : 150) * ((spawnH >= 9 && !safeTall) ? 0.35 : 1);
+  v += vc * (TUNE.vcW != null ? TUNE.vcW : 150)
+    * ((fever ? (spawnH >= 9 && !safeTall) : dangerous) ? 0.35 : 1);
   v += vcErased * (TUNE.erasedW != null ? TUNE.erasedW : 4); // bigger linked structure = more real potential
-  if (dangerous) v -= (spawnH - 9) * 150; // choke-zone pressure, only when truly crowded
+  if (dangerous) {
+    // Fever: choke-zone pressure. Normal: whole-field crowding.
+    v -= fever ? (spawnH - 9) * 150
+      : Math.max(0, field.avgH - 7.5) * 600 + Math.max(0, field.maxH - 11) * 150;
+  }
   // connectivity + group inventory (single pass over groups of size >= 2)
   const groups = findGroups(board, 2);
   const bigGroupCells = new Set();
@@ -1083,31 +1228,11 @@ function evalBoardFullUncached(board, chainTable) {
     else if (g.cells.length === 3) v += 30;
     if (g.cells.length >= 3) for (const c of g.cells) bigGroupCells.add(c);
   }
-  // Chain-tail links （連鎖尾）: a group resting directly on a different
-  // group is a cascade link — when the supporting group clears, the
-  // upper group drops and can complete or continue the chain (the
-  // snowball-tail principle). One link per supported group: full credit
-  // for a 3-group (one puyo from firing), partial for a 2-group.
-  {
-    const cellGroup = new Int16Array(160).fill(-1);
-    groups.forEach((g, gi) => { for (const c of g.cells) cellGroup[c] = gi; });
-    let links3 = 0;
-    let links2 = 0;
-    groups.forEach((g, gi) => {
-      if (g.cells.length < 2 || g.cells.length > 3) return;
-      let supported = false;
-      for (const c of g.cells) {
-        if ((c >> 3) <= 1) continue;
-        const below = cellGroup[c - 8];
-        if (below >= 0 && below !== gi) { supported = true; break; }
-      }
-      if (supported) {
-        if (g.cells.length === 3) links3++;
-        else links2++;
-      }
-    });
-    v += links3 * (TUNE.tailW != null ? TUNE.tailW : 120) + links2 * 40;
-  }
+  // Chain-tail links （連鎖尾）: see tailLinkValue — support-weighted,
+  // depth-aware (v10k).
+  v += tailLinkValue(board, groups);
+  const struct = structureValue(board, groups);
+  v += struct.turnaround + struct.upper;
   // GTR foundation template (partial credit for near-miss shapes).
   v += gtrScore(board) * (TUNE.gtrW != null ? TUNE.gtrW : 1);
   // buried seeds: small group with a different color directly above
@@ -1127,7 +1252,11 @@ function evalBoardFullUncached(board, chainTable) {
   for (let x = 1; x <= 6; x++) { total += h[x]; if (h[x] > maxH) maxH = h[x]; }
   v -= total * 2;
   for (let x = 1; x <= 5; x++) v -= Math.abs(h[x] - h[x + 1]) * 3;
-  for (const x of [3, 4]) if (h[x] > 8) v -= (h[x] - 8) * 16;
+  if (fever) {
+    for (const x of [3, 4]) if (h[x] > 8) v -= (h[x] - 8) * 16;
+  } else {
+    for (let x = 1; x <= 6; x++) if (h[x] > 10) v -= (h[x] - 10) * 16;
+  }
   if (maxH > 10) v -= (maxH - 10) * 22;
   // Fallen ojama carries no penalty of its own (Hakuho, 2026-12-10:
   // leeway evaluation applies only to warning/incoming ojama). It still
@@ -1145,11 +1274,11 @@ function evalBoardFullUncached(board, chainTable) {
       if (dig) v += 5;
     }
   }
-  return { value: v, vc, pot, spawnH };
+  return { value: v, vc, pot, spawnH, avgH: field.avgH, lowCols: field.lowCols, maxH: field.maxH, dangerous };
 }
 
-function evalBoard(board, chainTable) {
-  return evalBoardFull(board, chainTable).value;
+function evalBoard(board, chainTable, fever) {
+  return evalBoardFull(board, chainTable, fever).value;
 }
 
 // All-clear aiming (Hakuho, 2026-12-10): value fires by how close
@@ -1290,18 +1419,18 @@ function tornPenalty(pl) {
 // digging with a 1-chain is still waste. Returns 1 (full exemption),
 // 0.5 (half penalty) or 0.
 function emergencyDigFactor(parentBoard, parentSpawnH, parentPot) {
-  if (!parentBoard || parentSpawnH == null) return 0;
-  const h = heightsOf(parentBoard);
-  let total = 0, lowCols = 0;
-  for (let x = 1; x <= 6; x++) { total += h[x]; if (h[x] <= 7) lowCols++; }
-  const avgH = total / 6;
-  const roomless = avgH >= 7.5 || lowCols <= 1;
+  // v10k: normal play only (waste penalty is quiet/non-fever), so
+  // the choke columns no longer gate the exemption — the whole
+  // field must be crowded with no room and little potential.
+  if (!parentBoard) return 0;
+  const f = fieldOf(parentBoard);
+  const roomless = f.avgH >= 7.5 || f.lowCols <= 1;
   const lowPot = parentPot != null && parentPot <= 2;
   const midPot = parentPot != null && parentPot <= 3;
-  if (parentSpawnH >= 9 && roomless && lowPot) return 1;
-  if (parentSpawnH >= 9 && roomless && midPot) return 0.5;
-  if (parentSpawnH >= 10 && roomless) return 0.5; // imminent choke: dig at half price
-  if (parentSpawnH === 8 && roomless && lowPot) return 0.5;
+  if (f.crowded && roomless && lowPot) return 1;
+  if (f.crowded && roomless) return 0.5;
+  if (roomless && midPot && f.avgH >= 7.5) return 0.5;
+  if (roomless && lowPot && f.avgH >= 7) return 0.5;
   return 0;
 }
 
@@ -1317,16 +1446,17 @@ function wasteFirePenalty(res, quiet, parentSpawnH, oppDying, parentBoard, paren
   const base = res.chains === 1
     ? (TUNE.waste1 != null ? TUNE.waste1 : 6500)
     : (TUNE.waste2 != null ? TUNE.waste2 : 4500);
-  // Choke-column relief is digging too (v10d): a small fire that
-  // drops the choke columns by >= 3 (from >= 8) is excused, by 2
-  // is half price. Without ojama erased, choke relief, or the
-  // composite emergency, a quiet 1-2 chain must not win merely
+  // Tallest-column relief is digging too (v10d choke relief,
+  // v10k whole-field): a small fire that drops the tallest column
+  // by >= 2 (from >= 11) is excused, by 1 with the field average
+  // also falling is half price. Without ojama erased, relief, or
+  // the composite emergency, a quiet 1-2 chain must not win merely
   // by being the best-looking move (Hakuho 2026-12-11).
   let dig = emergencyDigFactor(parentBoard, parentSpawnH, parentPot);
-  if (parentSpawnH != null && parentSpawnH >= 8 && res.board) {
-    const postSpawnH = spawnHeightOf(res.board);
-    if (postSpawnH <= parentSpawnH - 3) dig = Math.max(dig, 1);
-    else if (postSpawnH <= parentSpawnH - 2) dig = Math.max(dig, 0.5);
+  if (parentBoard && res.board) {
+    const pre = fieldOf(parentBoard), post = fieldOf(res.board);
+    if (pre.maxH >= 11 && post.maxH <= pre.maxH - 2) dig = Math.max(dig, 1);
+    else if (pre.maxH >= 10 && post.maxH <= pre.maxH - 1 && post.avgH <= pre.avgH - 0.5) dig = Math.max(dig, 0.5);
   }
   return base * (1 - dig);
 }
@@ -1370,10 +1500,10 @@ function fireGeneric(res, rate, fever, req, parentPot, quiet, parentSpawnH, dept
   // a small voluntary fire is a waste of the structure. Kept at shaping
   // strength (700/chain) so it adjusts lines rather than deciding them.
   if (quiet && res.chains < 11) {
-    // v10d: target 11 while there is room to build. (Keeping the
-    // discipline on at spawnH >= 8 was tried and measurably
-    // killed survival in same-seed bench: tall boards must fire.)
-    const f = (parentSpawnH == null || parentSpawnH < 8) ? 1 : 0;
+    // v10d target 11; v10k: discipline relaxes only when the whole
+    // field is crowded (fieldOf discF), not at choke height 8 —
+    // choke 8-9 is a normal big-build height (pro play-learning).
+    const f = parentBoard ? fieldOf(parentBoard).discF : 1;
     v -= (11 - res.chains) * 800 * f;
   }
   // v10e mid-chain discipline: 3-7 chain voluntary fires are held
@@ -1381,7 +1511,7 @@ function fireGeneric(res, rate, fever, req, parentPot, quiet, parentSpawnH, dept
   // dying opponent, all-clear and ojama digging exempt).
   if (quiet && res.chains >= 3 && res.chains < 8 && !res.allClear && res.erasedOjama === 0
       && !(oppEval && oppEval.dying)) {
-    const mf = (parentSpawnH == null || parentSpawnH < 8) ? 1 : (parentSpawnH === 8 ? 0.5 : 0);
+    const mf = parentBoard ? fieldOf(parentBoard).discF : 1;
     v -= (8 - res.chains) * 600 * mf;
   }
   v -= wasteFirePenalty(res, quiet, parentSpawnH, !!(oppEval && oppEval.dying), parentBoard, parentPot);
@@ -1420,19 +1550,17 @@ function spawnHeightOf(board) {
 // dangerous: spawnH>=12, or spawnH>=10 with a crowded field
 // (avg>=7 or <=1 low column). safeTall: spawnH>=9 but avg<=6.5
 // and >=3 low columns — room to keep building.
-function dangerOf(board) {
-  const h = heightsOf(board);
-  const spawnH = Math.max(h[3], h[4]);
-  let total = 0, lowCols = 0, maxH = 0;
-  for (let x = 1; x <= 6; x++) {
-    total += h[x];
-    if (h[x] <= 7) lowCols++;
-    if (h[x] > maxH) maxH = h[x];
+function dangerOf(board, fever) {
+  const f = fieldOf(board);
+  if (fever) {
+    // Fever keeps choke-column danger (v10j terms).
+    return { spawnH: f.spawnH, avgH: f.avgH, lowCols: f.lowCols, maxH: f.maxH,
+      dangerous: f.spawnH >= 12 || (f.spawnH >= 10 && (f.avgH >= 7 || f.lowCols <= 1)),
+      safeTall: f.spawnH >= 9 && f.avgH <= 6.5 && f.lowCols >= 3, discF: f.discF };
   }
-  const avgH = total / 6;
-  const dangerous = spawnH >= 12 || (spawnH >= 10 && (avgH >= 7 || lowCols <= 1));
-  const safeTall = spawnH >= 9 && avgH <= 6.5 && lowCols >= 3;
-  return { spawnH, avgH, lowCols, maxH, dangerous, safeTall };
+  // Normal: whole-field distribution only.
+  return { spawnH: f.spawnH, avgH: f.avgH, lowCols: f.lowCols, maxH: f.maxH,
+    dangerous: f.crowded, safeTall: f.roomy, discF: f.discF };
 }
 
 // How much incoming ojama this field can deliberately absorb （受ける）.
@@ -1446,15 +1574,12 @@ function dangerOf(board) {
 // normalRootValue: the post-drop safety check uses the rate-projected amount.
 function absorbCap(board) {
   const capMax = TUNE.absorbCapMax != null ? TUNE.absorbCapMax : 20;
-  const h = heightsOf(board);
-  const spawnH = Math.max(h[3], h[4]);
-  let total = 0;
-  let maxH = 0;
-  for (let x = 1; x <= 6; x++) { total += h[x]; if (h[x] > maxH) maxH = h[x]; }
-  const avgH = total / 6;
-  let cap = (11 - spawnH) * 6;
-  if (avgH > 8) cap -= (avgH - 8) * 3;
-  if (maxH >= 12) cap = Math.floor(cap * 0.4);
+  const f = fieldOf(board);
+  // v10k: leeway from the whole distribution — average headroom to
+  // row 11, discounted when a column already reaches row 12.
+  let cap = (11 - f.avgH) * 6;
+  if (f.lowCols === 0) cap -= 6;
+  if (f.maxH >= 12) cap = Math.floor(cap * 0.4);
   if (cap < 0) cap = 0;
   return Math.min(capMax, Math.floor(cap));
 }
@@ -1492,16 +1617,16 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
         // the field, and little when the field could simply have taken
         // the hit and kept building.
         const absorbBoard = dropOjama(st.board, incomingEff);
-        const absorbSpawnH = isDead(absorbBoard) ? 19 : spawnHeightOf(absorbBoard);
+        const absorbField = fieldOf(absorbBoard);
         let bonus = 1200 + genValue(gen, 6);
-        if (absorbSpawnH >= 12) bonus += 2500; // offset or (nearly) die
-        else if (absorbSpawnH >= 9) bonus += 800;
+        if (isDead(absorbBoard) || absorbField.avgH >= 9.5) bonus += 2500; // offset or (nearly) die
+        else if (absorbField.crowded || absorbField.avgH >= 8) bonus += 800;
         // Opponent about to fire a big chain: offsetting now also
         // answers the coming attack, so it outranks absorbing.
         if (st.oppEval && st.oppEval.threat) bonus += 800;
         v += bonus;
       } else {
-        v += genValue(gen, 6) + 250 + (spawnHeightOf(st.board) >= 8 ? 250 : 0)
+        v += genValue(gen, 6) + 250 + (fieldOf(st.board).avgH >= 7.5 ? 250 : 0)
           + (st.oppEval && st.oppEval.threat ? 400 : 0); // partial counter vs threat
       }
       // v10e: absorbable incoming does not excuse firing 3-7 chains
@@ -1509,13 +1634,13 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
       // fires win in battle training). Exempt when absorbing would
       // be dangerous, choke is high, opponent dying, digging/all-clear.
       {
-        const sh0 = spawnHeightOf(st.board);
+        const field0 = fieldOf(st.board);
         const absorbB = dropOjama(st.board, incomingEff);
-        const absorbDanger = isDead(absorbB) || spawnHeightOf(absorbB) >= 10;
+        const absorbDanger = isDead(absorbB) || fieldOf(absorbB).crowded;
         if (res.chains >= 3 && res.chains < 8 && !res.allClear && res.erasedOjama === 0
-            && sh0 < 9 && !absorbDanger && incoming <= Math.min(12, absorbCap(st.board))
+            && !field0.crowded && !absorbDanger && incoming <= Math.min(12, absorbCap(st.board))
             && !(st.oppEval && st.oppEval.dying)) {
-          v -= (8 - res.chains) * 800 * (sh0 === 8 ? 0.5 : 1);
+          v -= (8 - res.chains) * 800 * field0.discF;
         }
       }
       // gauge: +1 per chain step while warnings remain (engine rule)
@@ -1548,9 +1673,10 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
       // v10j: a safe tall board (other columns low, room remains)
       // is not an emergency — discipline stays at the spawnH8 level
       // instead of collapsing to 0.15/0.3 (Hakuho hypothesis).
+      // v10k: discipline factor from the whole field distribution,
+      // not choke height (choke 8-9 is normal big-build height).
       const danger = dangerOf(st.board);
-      const discF = danger.safeTall ? 0.5
-        : sh < 8 ? 1 : sh === 8 ? 0.5 : sh === 9 ? 0.3 : 0.15;
+      const discF = danger.discF;
       if (res.chains < target) {
         v -= (target - res.chains) * 650 * discF;
       }
@@ -1584,7 +1710,7 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
       // line at 7-9 chains (v10j): that bonus made tall-board
       // 7-8 chain fires win over building one more move. Digging
       // fires (<7) and real big fires (>=10) keep it.
-      if (dangerOf(st.board).dangerous && res.chains >= 3 && (res.chains < 7 || res.chains >= 10)) v += 2000;
+      if (danger.dangerous && res.chains >= 3 && (res.chains < 7 || res.chains >= 10)) v += 2000; // v10k: whole-field crowded only
       if (res.chains >= 8) v += (res.chains - 7) * 600;
       if (res.chains >= 10) v += (res.chains - 9) * 1200;
       if (res.chains >= 12) v += (res.chains - 11) * 1500;
@@ -1608,7 +1734,8 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
     const capEff = threat ? Math.floor(cap * 0.6) : cap;
     if (incoming <= capEff) {
       const boardEff = incomingEff === incoming ? board : dropOjama(res.board, incomingEff);
-      if (!isDead(boardEff) && spawnHeightOf(boardEff) <= (threat ? 7 : 9)) {
+      const effField = fieldOf(boardEff);
+      if (!isDead(boardEff) && !effField.crowded && effField.avgH <= (threat ? 6.5 : 8)) {
         const pot = rootPotential(st, chainTable);
         v += pot * (TUNE.absorbPotW != null ? TUNE.absorbPotW : 150) * (threat ? 0.5 : 1);
       }
@@ -1765,7 +1892,7 @@ function extendLine(seed, pieces, chainTable, rate, fever, req, quiet) {
     const arr = Array.from(nextMap.values());
     for (const s of arr) {
       if (s.terminal && s.rank != null) continue; // carried fever-fire rank stands (v10f)
-      const ev = evalBoardFull(s.board, chainTable);
+      const ev = evalBoardFull(s.board, chainTable, fever);
       s.pot = ev.pot;
       s.spawnH = ev.spawnH;
       s.rank = s.acc + ev.value;
@@ -1840,7 +1967,7 @@ function planFromState(st) {
     const ctx = st.fever
       ? feverRootValue(res, st, rate, incoming, chainTable)
       : normalRootValue(res, st, rate, incoming, chainTable);
-    const ev = evalBoardFull(ctx.board, chainTable);
+    const ev = evalBoardFull(ctx.board, chainTable, st.fever);
     roots.push({
       px: pl.px, d: pl.d, res,
       acc: ctx.value - tornPenalty(pl),
@@ -1937,7 +2064,7 @@ function planFromState(st) {
     // Rank each candidate exactly once, then sort by the stored rank.
     let n = 0;
     for (const s of arr) {
-      const ev = evalBoardFull(s.board, chainTable);
+      const ev = evalBoardFull(s.board, chainTable, st.fever);
       s.vc = ev.vc;
       s.pot = ev.pot;
       s.spawnH = ev.spawnH;
@@ -2056,12 +2183,13 @@ function planFromState(st) {
     const spawnH0 = Math.max(h0[3], h0[4]);
     const pot0 = rootPotential(st, chainTable);
     const lines = [];
-    lines.push(`fever=${st.fever ? 1 : 0} req=${st.req} quiet=${quiet ? 1 : 0} incoming=${incoming} spawnH=${spawnH0} pot=${pot0} elapsed=${st.elapsed || 0} rate=${rate} queue=${queue.length}`);
+    const field0 = fieldOf(st.board);
+    lines.push(`fever=${st.fever ? 1 : 0} req=${st.req} quiet=${quiet ? 1 : 0} incoming=${incoming} spawnH=${spawnH0} avgH=${field0.avgH.toFixed(1)} low=${field0.lowCols} maxH=${field0.maxH} discF=${field0.discF} turn=${Math.round(structureValue(st.board).turnaround)} upper=${Math.round(structureValue(st.board).upper)} pot=${pot0} elapsed=${st.elapsed || 0} rate=${rate} queue=${queue.length}`);
     const bc = bestKey.res;
     lines.push(`chosen x=${bestKey.px} d=${bestKey.d} chains=${bc.chains} score=${bc.score} acc=${r0(bestKey.acc)} rootRank=${r0(bestKey.rank)} finalVal=${r0(bestVal)} potPost=${bestKey.pot} spawnHPost=${bestKey.spawnH}`);
     if (bc.chains > 0 && !st.fever) {
       const target = Math.max(pot0, 11);
-      const discF = spawnH0 < 8 ? 1 : spawnH0 === 8 ? 0.5 : spawnH0 === 9 ? 0.3 : 0.15;
+      const discF = field0.discF;
       const targetPen = incoming === 0 && bc.chains < target
         ? (target - bc.chains) * 650 * discF : 0;
       lines.push(`fire chains^2*100=${bc.chains * bc.chains * 100} targetPen=-${r0(targetPen)} wastePen=-${r0(wasteFirePenalty(bc, quiet, spawnH0, !!(st.oppEval && st.oppEval.dying), st.board, pot0))} allClearAim=${r0(allClearAimValue(bc, false, null))} erasedOjama=${bc.erasedOjama}`);
@@ -2242,7 +2370,7 @@ if (typeof module !== 'undefined' && module.exports) {
     heightsOf, isDead, findGroups, resolve, pieceCells, applyCells,
     placements, humanReachable, dropOjama, virtualChains, potential1, potential2, tailLinkValue, gtrScore, evalBoard, evalBoardFull, fireGeneric,
     normalRootValue, feverRootValue, absorbCap, wasteFirePenalty, emergencyDigFactor, parseOppBoard, evalOpponent, oppEvalCached, isKillFire, tornPenalty, planFromState, stateFromArgs,
-    planFromArgs, getDebugLines, allClearAimValue, dangerOf, SHAPES, AXIS_INDEX, groupBonus, colorBonus,
+    planFromArgs, getDebugLines, allClearAimValue, dangerOf, fieldOf, structureValue, SHAPES, AXIS_INDEX, groupBonus, colorBonus,
     PLAN_BUDGET_MS, BEAM_WIDTH, MAX_PIECES,
   };
 }
