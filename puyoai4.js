@@ -1115,6 +1115,21 @@ function fieldOf(board) {
            spawnH: Math.max(h[3], h[4]) };
 }
 
+// v11b (GPT log analysis, Hakuho 2026-12-12): discF falls to 0.15 on a
+// crowded field, so targetPen=-650*(11-chains)*discF shrinks to -488
+// for a 6-chain and firing the main line early wins over building.
+// Digging / survival fires (<5) keep the relaxed factor, but a
+// main-line 5-9 chain fire keeps a discipline floor of 0.4 however
+// crowded the field is. All-clear, ojama-digging and finishing fires
+// against a dying opponent are exempt (all-clear value unchanged).
+function mainlineDiscF(discF, res, oppDying) {
+  if (res.chains >= 5 && res.chains < 10 && !res.allClear
+      && res.erasedOjama === 0 && !oppDying) {
+    return Math.max(discF, TUNE.mainlineDiscFloor != null ? TUNE.mainlineDiscFloor : 0.4);
+  }
+  return discF;
+}
+
 // Static board evaluation (higher = better). Mirrors the v2/v3 evaluation
 // terms (connectivity, buried seeds, height shape, ojama) plus the
 // threshold-3 virtual-chain potential used by v3.
@@ -1530,7 +1545,8 @@ function fireGeneric(res, rate, fever, req, parentPot, quiet, parentSpawnH, dept
     // v10d target 11; v10k: discipline relaxes only when the whole
     // field is crowded (fieldOf discF), not at choke height 8 —
     // choke 8-9 is a normal big-build height (pro play-learning).
-    const f = parentBoard ? fieldOf(parentBoard).discF : 1;
+    const f = mainlineDiscF(parentBoard ? fieldOf(parentBoard).discF : 1,
+      res, !!(oppEval && oppEval.dying));
     v -= (11 - res.chains) * 800 * f;
   }
   // v10e mid-chain discipline: 3-7 chain voluntary fires are held
@@ -1538,7 +1554,8 @@ function fireGeneric(res, rate, fever, req, parentPot, quiet, parentSpawnH, dept
   // dying opponent, all-clear and ojama digging exempt).
   if (quiet && res.chains >= 3 && res.chains < 8 && !res.allClear && res.erasedOjama === 0
       && !(oppEval && oppEval.dying)) {
-    const mf = parentBoard ? fieldOf(parentBoard).discF : 1;
+    const mf = mainlineDiscF(parentBoard ? fieldOf(parentBoard).discF : 1,
+      res, !!(oppEval && oppEval.dying));
     v -= (8 - res.chains) * 600 * mf;
   }
   v -= wasteFirePenalty(res, quiet, parentSpawnH, !!(oppEval && oppEval.dying), parentBoard, parentPot);
@@ -1704,14 +1721,16 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
       // not choke height (choke 8-9 is normal big-build height).
       const danger = dangerOf(st.board);
       const discF = danger.discF;
+      // v11b: main-line 5-9 fires keep the 0.4 discipline floor.
+      const effDiscF = mainlineDiscF(discF, res, !!(st.oppEval && st.oppEval.dying));
       if (res.chains < target) {
-        v -= (target - res.chains) * 650 * discF;
+        v -= (target - res.chains) * 650 * effDiscF;
       }
       // Mid-chain root discipline, mirroring the beam's v10e term
       // (the root previously had none in quiet positions).
       if (res.chains >= 3 && res.chains < 8 && !res.allClear && res.erasedOjama === 0
           && !(st.oppEval && st.oppEval.dying)) {
-        v -= (8 - res.chains) * 600 * discF;
+        v -= (8 - res.chains) * 600 * effDiscF;
       }
       // v10j (Hakuho: firing the main line at 7-8 chains is the
       // problem; all-clear 5-chain is fine): 7-9 chain main-line
@@ -1720,7 +1739,7 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
       // 8 at spawnH 10-11 was nearly free.
       if (res.chains >= 7 && res.chains < 10 && !res.allClear && res.erasedOjama === 0
           && !(st.oppEval && st.oppEval.dying)) {
-        v -= (10 - res.chains) * 700 * Math.max(discF, 0.4);
+        v -= (10 - res.chains) * 700 * effDiscF;
       }
       const opp = st.oppEval || null;
       v -= wasteFirePenalty(res, true, sh, !!(opp && opp.dying), st.board, pot);
@@ -2216,7 +2235,7 @@ function planFromState(st) {
     lines.push(`chosen x=${bestKey.px} d=${bestKey.d} chains=${bc.chains} score=${bc.score} acc=${r0(bestKey.acc)} rootRank=${r0(bestKey.rank)} finalVal=${r0(bestVal)} potPost=${bestKey.pot} spawnHPost=${bestKey.spawnH}`);
     if (bc.chains > 0 && !st.fever) {
       const target = Math.max(pot0, 11);
-      const discF = field0.discF;
+      const discF = mainlineDiscF(field0.discF, bc, !!(st.oppEval && st.oppEval.dying));
       const targetPen = incoming === 0 && bc.chains < target
         ? (target - bc.chains) * 650 * discF : 0;
       lines.push(`fire chains^2*100=${bc.chains * bc.chains * 100} targetPen=-${r0(targetPen)} wastePen=-${r0(wasteFirePenalty(bc, quiet, spawnH0, !!(st.oppEval && st.oppEval.dying), st.board, pot0))} allClearAim=${r0(allClearAimValue(bc, false, null))} erasedOjama=${bc.erasedOjama}`);
@@ -2397,7 +2416,7 @@ if (typeof module !== 'undefined' && module.exports) {
     heightsOf, isDead, findGroups, resolve, pieceCells, applyCells,
     placements, humanReachable, dropOjama, virtualChains, potential1, potential2, tailLinkValue, gtrScore, evalBoard, evalBoardFull, fireGeneric,
     normalRootValue, feverRootValue, absorbCap, wasteFirePenalty, emergencyDigFactor, parseOppBoard, evalOpponent, oppEvalCached, isKillFire, tornPenalty, planFromState, stateFromArgs,
-    planFromArgs, getDebugLines, allClearAimValue, dangerOf, fieldOf, structureValue, SHAPES, AXIS_INDEX, groupBonus, colorBonus,
+    planFromArgs, getDebugLines, allClearAimValue, dangerOf, fieldOf, mainlineDiscF, structureValue, SHAPES, AXIS_INDEX, groupBonus, colorBonus,
     PLAN_BUDGET_MS, BEAM_WIDTH, MAX_PIECES,
   };
 }
