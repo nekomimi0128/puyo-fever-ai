@@ -1,4 +1,5 @@
 'use strict';
+/* Muse line: extension id 'puyoai4' (stable, existing sb3 blocks). GPT line uses id 'puyoai11' so both can be loaded in one project without conflict; dual sb3 switches via AI_ENGINE variable (keys m/g). */
 /* v11f: two-layer warning ojama. layer1=normal field, layer2=fever field
  * (bridge: puyo_お邪魔[1]/[2]). Fever: only layer2 falls; layer1 stays
  * but is offsettable; at fever end layer2 merges into layer1; attack
@@ -2460,7 +2461,7 @@ class PuyoAIV4 {
   getInfo() {
     return {
       id: 'puyoai4',
-      name: 'Puyo AI v4',
+      name: 'Puyo AI Muse',
       color1: '#2a9d8f',
       blocks: [
         {
