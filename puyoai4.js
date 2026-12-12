@@ -77,6 +77,16 @@
  * success so a build-then-extend line can beat firing now, and
  * firing well below the board potential / below a reachable
  * extension while fever time remains is penalised.
+ * v10g (Hakuho 2026-12-12): chain value above firepower value.
+ * Fire value was chains^2*60 + capped gen*5; in tokoton the
+ * firepower term (and margin logic generally) must not make a
+ * short chain look worth firing. Chain term rises to chains^2*100
+ * and the gen/firepower term only counts when it can actually
+ * hurt the opponent: incoming ojama to offset, or an opponent
+ * who is dying / threatening (vs mode). Quiet solo fires are
+ * valued by chains alone. Fever fire terminalisation now only
+ * applies to seeds of 9+ chains (Hakuho 2026-12-12): low seeds
+ * keep searching for extension lines past a fireable move.
  * Absorb/counter balance (Hakuho 2026-12-11): when the opponent
  * holds a big chain potential (threat), prefer offset/counter
  * fires and only absorb within a safely non-lethal range — the
@@ -1266,7 +1276,8 @@ function genValue(gen, w) { return Math.min(gen, 48) * w; }
 function fireGeneric(res, rate, fever, req, parentPot, quiet, parentSpawnH, depth, oppEval, parentBoard) {
   if (res.chains <= 0) return 0;
   const gen = Math.floor(res.score / rate);
-  let v = res.chains * res.chains * 60 + genValue(gen, 5) + res.erasedOjama * 9;
+  let v = res.chains * res.chains * 100 + res.erasedOjama * 9;
+  if (oppEval && (oppEval.dying || oppEval.threat)) v += genValue(gen, 5); // firepower only when it can hurt them (v10g)
   v += allClearAimValue(res, fever, req, depth);
   if (fever && !res.allClear && res.chains < req) v -= 3000 + (req - res.chains) * 2500; // graded seed waste
   if (fever && req != null && (res.chains >= req || res.allClear)) {
@@ -1283,7 +1294,7 @@ function fireGeneric(res, rate, fever, req, parentPot, quiet, parentSpawnH, dept
   }
   if (!fever && parentPot != null) {
     if (res.chains < parentPot) v -= (parentPot - res.chains) * 1000;
-    else if (res.chains >= 5) v += 200 * res.chains; // completed the build
+    else if (res.chains >= 5) v += 300 * res.chains; // completed the build
   }
   // Quiet-time discipline inside the beam: while there is room to build,
   // a small voluntary fire is a waste of the structure. Kept at shaping
@@ -1377,7 +1388,8 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
   const projRate = st.rateProj != null && st.rateProj >= 1 ? st.rateProj : rate;
   const incomingEff = Math.ceil(incoming * rate / projRate);
   if (res.chains > 0) {
-    v += res.chains * res.chains * 60 + genValue(gen, 5) + res.erasedOjama * 9;
+    v += res.chains * res.chains * 100 + res.erasedOjama * 9;
+    if (incoming > 0 || (st.oppEval && (st.oppEval.dying || st.oppEval.threat))) v += genValue(gen, 5); // v10g
     v += allClearAimValue(res, false, null);
     if (res.allClear) v += 300; // + fever-time stock (+5s) small value
     if (incoming > 0) {
@@ -1446,8 +1458,8 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
         v += 1000; // early harassment before their big chain lands
       }
       if (sh >= 10 && res.chains >= 3) v += 2000; // emergency fire to survive
-      if (res.chains >= 8) v += (res.chains - 7) * 400;
-      if (res.chains >= 10) v += (res.chains - 9) * 800;
+      if (res.chains >= 8) v += (res.chains - 7) * 600;
+      if (res.chains >= 10) v += (res.chains - 9) * 1200;
       if (res.chains >= 12) v += (res.chains - 11) * 1500;
       if (st.oppWarn >= 10 && gen >= st.oppWarn) v += 1500; // counter-fire
     }
@@ -1717,7 +1729,7 @@ function planFromState(st) {
       // evaluating lines beyond the fire only invents moves that
       // block the firing point. Static eval of the post-fire board
       // stays; expansion beyond it does not.
-      terminal: !!(st.fever && res.chains > 0 && (res.chains >= st.req || res.allClear)),
+      terminal: !!(st.fever && st.req >= 9 && res.chains > 0 && (res.chains >= st.req || res.allClear)), // v10g: low seeds (<9) keep extension search, no terminal cut
     });
   }
   if (!roots.length) { WORK_LEFT = Infinity; WALL_DEADLINE = Infinity; EVAL_CACHE = null; return null; }
@@ -1781,7 +1793,7 @@ function planFromState(st) {
         const res = resolve(pl.placed, chainTable, 4);
         const acc = s.acc + fireGeneric(res, rate, st.fever, st.req, s.pot, quiet, s.spawnH, depth, st.oppEval, s.board) * discount;
         const sig = boardSig(res.board);
-        const terminal = !!(st.fever && res.chains > 0 && (res.chains >= st.req || res.allClear));
+        const terminal = !!(st.fever && st.req >= 9 && res.chains > 0 && (res.chains >= st.req || res.allClear)); // v10g low-seed exemption
         const mapKey = terminal ? sig + 'T' : sig;
         const prev = nextMap.get(mapKey);
         if (!prev || acc > prev.acc) nextMap.set(mapKey, { board: res.board, acc, rootKey: s.rootKey, vc: 0, pot: 0, spawnH: 0, terminal });
