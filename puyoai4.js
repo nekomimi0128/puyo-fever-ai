@@ -87,6 +87,22 @@
  * valued by chains alone. Fever fire terminalisation now only
  * applies to seeds of 9+ chains (Hakuho 2026-12-12): low seeds
  * keep searching for extension lines past a fireable move.
+ * v10h (Hakuho live verdict on v10g, 2026-12-12): after one big
+ * chain the AI fires 1-2 chains and caps at 6-7 — the second
+ * chain is not built; a 5-chain fever seed is not extended to
+ * 8-9 either. Causes found in code: (1) beam selection was pure
+ * rank order, so descendants of an already-fired root (acc carries
+ * the whole fire value) filled all 90 beam slots and build lines
+ * — second-chain construction, fever extension — were pruned
+ * before they could fire. Beam selection now caps states per
+ * root, preserving line diversity. (2) The remain-field tail
+ * value (the second chain's seed) was weighted 0.25 of its
+ * already-small scale; it now counts in full. (3) A 1-chain
+ * leaving <=6 cells was waste-exempt as near-all-clear cleanup,
+ * so post-big-fire remains were tidied away instead of built on;
+ * the exemption now needs >=2 chains (actual all-clear still
+ * exempt). (4) Fever low-seed extension bonus/hold discount
+ * raised (target: 5-seed extended to 8-9).
  * Absorb/counter balance (Hakuho 2026-12-11): when the opponent
  * holds a big chain potential (threat), prefer offset/counter
  * fires and only absorb within a safely non-lethal range — the
@@ -975,7 +991,7 @@ function evalBoardFullUncached(board, chainTable) {
   // level) and the tail-extension room beside the trigger column.
   // Both reuse work potential1 already paid for. Small shaping
   // weights; TUNE.remainTailW / TUNE.chiW = 0 disables for A/B.
-  v += potInfo.remainTail * (TUNE.remainTailW != null ? TUNE.remainTailW : 0.25);
+  v += potInfo.remainTail * (TUNE.remainTailW != null ? TUNE.remainTailW : 1); // v10h: second-chain seed counts in full
   v += potInfo.chi * (TUNE.chiW != null ? TUNE.chiW : 12);
   // ama §3.1 (v5 item 2): bounded multi-drop quiescence. Only the
   // excess over potential1 is credited, at potential1's rate, and
@@ -986,7 +1002,7 @@ function evalBoardFullUncached(board, chainTable) {
     const p2 = potential2(board, chainTable);
     if (p2.eff > pot) {
       v += (p2.eff - pot) * (TUNE.potW != null ? TUNE.potW : 650) * (spawnH >= 10 ? 0.4 : 1) * (TUNE.pot2W != null ? TUNE.pot2W : 1);
-      v += p2.remainTail * (TUNE.remainTailW != null ? TUNE.remainTailW : 0.25) * 0.5;
+      v += p2.remainTail * (TUNE.remainTailW != null ? TUNE.remainTailW : 1) * 0.5;
     }
   }
   // Out of work, skip the threshold-3 virtual resolve — on
@@ -1243,7 +1259,7 @@ function wasteFirePenalty(res, quiet, parentSpawnH, oppDying, parentBoard, paren
   for (let y = 1; y <= 19; y++) {
     for (let x = 1; x <= 6; x++) if (res.board[y * 8 + x] !== 0) r++;
   }
-  if (r <= 6) return 0;
+  if (r <= 6 && res.chains >= 2) return 0; // v10h: 1-chain cleanup of post-fire remains is not digging
   const base = res.chains === 1
     ? (TUNE.waste1 != null ? TUNE.waste1 : 6500)
     : (TUNE.waste2 != null ? TUNE.waste2 : 4500);
@@ -1287,7 +1303,7 @@ function fireGeneric(res, rate, fever, req, parentPot, quiet, parentSpawnH, dept
     // low seeds were not extended). Excess over req earns an
     // extension bonus, stronger when req is low.
     const excess = Math.max(0, res.chains - req);
-    v += 28000 + excess * (req <= 6 ? 4000 : 2000) + excess * excess * 300;
+    v += 28000 + excess * (req <= 6 ? 5500 : 2000) + excess * excess * 400; // v10h low-seed extension
     if (parentPot != null && res.chains < parentPot) {
       v -= (parentPot - res.chains) * (req <= 6 ? 1500 : 800); // fired below reachable extension
     }
@@ -1510,7 +1526,7 @@ function feverRootValue(res, st, rate, incoming, chainTable) {
       // beam success raised (fireGeneric) so a build-then-extend
       // line can actually beat firing immediately.
       const excess = Math.max(0, res.chains - st.req);
-      v += excess * (st.req <= 6 ? 4000 : 2000) + excess * excess * 300;
+      v += excess * (st.req <= 6 ? 5500 : 2000) + excess * excess * 400; // v10h
       // Hold incentive: with fever time left and a reachable
       // extension above what this fire achieves, firing a low
       // seed now is discounted by the extension forgone.
@@ -1522,7 +1538,7 @@ function feverRootValue(res, st, rate, incoming, chainTable) {
         // it almost never fired (v10f). Discount by the extension
         // value at stake instead; all-clear and already-extended
         // fires are exempt above.
-        v -= st.req <= 6 ? 7000 : 4000;
+        v -= st.req <= 6 ? 10000 : 4000; // v10h
       }
     } else if (incoming > 0) {
       // Fever-side danger: clearing at all prevents the drop — defense
@@ -1821,7 +1837,27 @@ function planFromState(st) {
       if ((++n & 3) === 0 && (WORK_LEFT <= mainFloor || Date.now() > WALL_DEADLINE)) { aborted = true; break; }
     }
     arr.sort((a, z) => (z.rank || -Infinity) - (a.rank || -Infinity));
-    beam = arr.slice(0, TUNE.beamW != null ? TUNE.beamW : BEAM_WIDTH);
+    // v10h beam diversity: cap states per root. Pure rank order let
+    // descendants of an already-fired root (acc carries the whole
+    // fire value, thousands above any build state) fill every beam
+    // slot, pruning second-chain / fever-extension build lines
+    // before they could fire (Hakuho: after one big chain only
+    // 1-2 chains; 5-seed never extended). Leftover slots backfill
+    // in rank order so the cap never shrinks the beam.
+    {
+      const width = TUNE.beamW != null ? TUNE.beamW : BEAM_WIDTH;
+      const perRootCap = TUNE.beamPerRoot != null ? TUNE.beamPerRoot : 16;
+      const counts = new Map();
+      const picked = [];
+      const rest = [];
+      for (const s of arr) {
+        const c = counts.get(s.rootKey) || 0;
+        if (c < perRootCap && picked.length < width) { picked.push(s); counts.set(s.rootKey, c + 1); }
+        else rest.push(s);
+      }
+      for (const s of rest) { if (picked.length >= width) break; picked.push(s); }
+      beam = picked;
+    }
     for (const s of beam) {
       if (deadRoots.has(s.rootKey)) continue; // v7 fix 1: dead roots stay pinned to DEATH_VALUE
       if (s.rank > (bestByRoot.get(s.rootKey) || -Infinity)) bestByRoot.set(s.rootKey, s.rank);
