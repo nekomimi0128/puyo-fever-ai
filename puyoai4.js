@@ -114,6 +114,23 @@
  * Also adds a debug breakdown: last plan's evaluation lines via
  * the 'debugline' reporter into a TurboWarp list (AIデバッグ);
  * plan's "x,d" return is unchanged.
+ * v10j (Hakuho real-device debug log 2026-12-12, v10i, max 8):
+ * pot stagnated at 5-7 while spawnH climbed to 8-11, then forced
+ * fires/digs. All-clear aim is explicitly kept (Hakuho: firing a
+ * 5-chain for all-clear approach is fine). Cause in eval: pot
+ * convex only above 7 (120) so extending pot 5->8 was worth little
+ * more than vc/group shaping, and height penalties were trivial
+ * (choke >8: -16/step) so tall low-pot boards were not priced.
+ * Changes: pot convex starts above 5 at 160 (pot8 +1440, pot10
+ * +4000), and a height-vs-pot deficit penalty prices spawnH>=8
+ * boards whose pot lags height by >2. Main-line 7-9 chain fires
+ * keep a discipline floor when tall and no longer get the
+ * emergency bonus (digs <7 and >=10 keep it). Danger is no longer
+ * spawnH alone (Hakuho hypothesis): dangerOf uses all column
+ * heights — safe tall boards (avg<=6.5, >=3 low columns) keep
+ * full pot value and spawnH8-level discipline; only crowded tall
+ * boards (avg>=7 or <=1 low column, or spawnH>=12) are dangerous.
+ * Debug list unchanged.
  * Absorb/counter balance (Hakuho 2026-12-11): when the opponent
  * holds a big chain potential (threat), prefer offset/counter
  * fires and only absorb within a safely non-lethal range — the
@@ -994,15 +1011,34 @@ function evalBoardFullUncached(board, chainTable) {
   const h = heightsOf(board);
   let v = 0;
   const spawnH = Math.max(h[3], h[4]);
+  // v10j danger from all columns (see dangerOf): a safe tall board
+  // (low average, several low columns) must not be priced as dying.
+  let _tot = 0, _low = 0;
+  for (let x = 1; x <= 6; x++) { _tot += h[x]; if (h[x] <= 7) _low++; }
+  const _avgH = _tot / 6;
+  const dangerous = spawnH >= 12 || (spawnH >= 10 && (_avgH >= 7 || _low <= 1));
+  const safeTall = spawnH >= 9 && _avgH <= 6.5 && _low >= 3;
+  const potScale = dangerous ? 0.4 : 1;
   // Real potential (one perfect trigger puyo) is the primary term: the
   // threshold-3 virtual count alone wildly overrates boards of loose
   // 3-groups that never convert (vc 14 boards firing 1-chains).
   const potInfo = potential1(board, chainTable);
   const pot = potInfo.pot;
-  v += pot * (TUNE.potW != null ? TUNE.potW : 650) * (spawnH >= 10 ? 0.4 : 1);
+  v += pot * (TUNE.potW != null ? TUNE.potW : 650) * potScale;
   // Convex top end: a 12-13 chain is worth far more than two 6-7 chains
-  // (chain-bonus table grows steeply), so potential above 7 compounds.
-  if (pot > 7) v += (pot - 7) * (pot - 7) * (TUNE.potConvexW != null ? TUNE.potConvexW : 120) * (spawnH >= 10 ? 0.4 : 1);
+  // (chain-bonus table grows steeply), so potential compounds.
+  // v10j: convex starts above 5 (was 7, weight 120) — in Hakuho's
+  // real-device log pot stagnated at 5-7 because extending it was
+  // worth little more than vc/group shaping.
+  if (pot > 5) v += (pot - 5) * (pot - 5) * (TUNE.potConvexW != null ? TUNE.potConvexW : 160) * potScale;
+  // v10j height-vs-pot deficit: a tall board whose potential lags
+  // its choke height is filling up without growing the chain; it
+  // ends in forced mid fires/digs (log: spawnH 8-11 at pot 5-7).
+  // Legit big builds (pot close to height) are not priced.
+  if (spawnH >= 8) {
+    const deficit = spawnH - pot;
+    if (deficit > 2) v -= (deficit - 2) * (TUNE.deficitW != null ? TUNE.deficitW : 300) * (safeTall ? 0.5 : 1);
+  }
   v += potInfo.erased * (TUNE.potErasedW != null ? TUNE.potErasedW : 6);
   // ama §3.6 (v5 item 1): the best trigger's aftermath — remain-field
   // tail links (seed of the next chain; in Fever, of the next seed
@@ -1019,7 +1055,7 @@ function evalBoardFullUncached(board, chainTable) {
   if (pot2Enabled()) {
     const p2 = potential2(board, chainTable);
     if (p2.eff > pot) {
-      v += (p2.eff - pot) * (TUNE.potW != null ? TUNE.potW : 650) * (spawnH >= 10 ? 0.4 : 1) * (TUNE.pot2W != null ? TUNE.pot2W : 1);
+      v += (p2.eff - pot) * (TUNE.potW != null ? TUNE.potW : 650) * potScale * (TUNE.pot2W != null ? TUNE.pot2W : 1);
       v += p2.remainTail * (TUNE.remainTailW != null ? TUNE.remainTailW : 1) * 0.5;
     }
   }
@@ -1036,9 +1072,9 @@ function evalBoardFullUncached(board, chainTable) {
     vc = vcRes.chains;
     vcErased = vcRes.erasedTotal;
   }
-  v += vc * (TUNE.vcW != null ? TUNE.vcW : 150) * (spawnH >= 9 ? 0.35 : 1);
+  v += vc * (TUNE.vcW != null ? TUNE.vcW : 150) * ((spawnH >= 9 && !safeTall) ? 0.35 : 1);
   v += vcErased * (TUNE.erasedW != null ? TUNE.erasedW : 4); // bigger linked structure = more real potential
-  if (spawnH >= 10) v -= (spawnH - 9) * 150; // choke-zone pressure
+  if (dangerous) v -= (spawnH - 9) * 150; // choke-zone pressure, only when truly crowded
   // connectivity + group inventory (single pass over groups of size >= 2)
   const groups = findGroups(board, 2);
   const bigGroupCells = new Set();
@@ -1376,6 +1412,29 @@ function spawnHeightOf(board) {
   return Math.max(h[3], h[4]);
 }
 
+// v10j (Hakuho hypothesis): choke-column height alone is a coarse
+// danger signal — a board can have spawnH 10-11 yet be safe if the
+// other columns are low and placement room remains, and firing the
+// main line there is a misjudgment. Danger uses all column heights:
+// average height and how many columns are still low (<=7).
+// dangerous: spawnH>=12, or spawnH>=10 with a crowded field
+// (avg>=7 or <=1 low column). safeTall: spawnH>=9 but avg<=6.5
+// and >=3 low columns — room to keep building.
+function dangerOf(board) {
+  const h = heightsOf(board);
+  const spawnH = Math.max(h[3], h[4]);
+  let total = 0, lowCols = 0, maxH = 0;
+  for (let x = 1; x <= 6; x++) {
+    total += h[x];
+    if (h[x] <= 7) lowCols++;
+    if (h[x] > maxH) maxH = h[x];
+  }
+  const avgH = total / 6;
+  const dangerous = spawnH >= 12 || (spawnH >= 10 && (avgH >= 7 || lowCols <= 1));
+  const safeTall = spawnH >= 9 && avgH <= 6.5 && lowCols >= 3;
+  return { spawnH, avgH, lowCols, maxH, dangerous, safeTall };
+}
+
 // How much incoming ojama this field can deliberately absorb （受ける）.
 // Leeway is modeled from measurable field features (Hakuho's rule: a
 // field with leeway can take ~3.5 columns' worth ≈ 20 ojama; a field
@@ -1486,7 +1545,12 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
       // spawnH>=8 exemption stays, since v10d measured beam
       // discipline there killing survival.
       const target = Math.max(pot, 11);
-      const discF = sh < 8 ? 1 : sh === 8 ? 0.5 : sh === 9 ? 0.3 : 0.15;
+      // v10j: a safe tall board (other columns low, room remains)
+      // is not an emergency — discipline stays at the spawnH8 level
+      // instead of collapsing to 0.15/0.3 (Hakuho hypothesis).
+      const danger = dangerOf(st.board);
+      const discF = danger.safeTall ? 0.5
+        : sh < 8 ? 1 : sh === 8 ? 0.5 : sh === 9 ? 0.3 : 0.15;
       if (res.chains < target) {
         v -= (target - res.chains) * 650 * discF;
       }
@@ -1495,6 +1559,15 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
       if (res.chains >= 3 && res.chains < 8 && !res.allClear && res.erasedOjama === 0
           && !(st.oppEval && st.oppEval.dying)) {
         v -= (8 - res.chains) * 600 * discF;
+      }
+      // v10j (Hakuho: firing the main line at 7-8 chains is the
+      // problem; all-clear 5-chain is fine): 7-9 chain main-line
+      // fires keep a discipline floor even when tall — discF 0.15
+      // at spawnH>=10 made targetPen ~-293 in the log, so firing
+      // 8 at spawnH 10-11 was nearly free.
+      if (res.chains >= 7 && res.chains < 10 && !res.allClear && res.erasedOjama === 0
+          && !(st.oppEval && st.oppEval.dying)) {
+        v -= (10 - res.chains) * 700 * Math.max(discF, 0.4);
       }
       const opp = st.oppEval || null;
       v -= wasteFirePenalty(res, true, sh, !!(opp && opp.dying), st.board, pot);
@@ -1507,7 +1580,11 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
       if (opp && opp.threat && res.chains >= 3 && gen >= 6) {
         v += 1000; // early harassment before their big chain lands
       }
-      if (sh >= 10 && res.chains >= 3) v += 2000; // emergency fire to survive
+      // Emergency fire to survive — but not by firing the main
+      // line at 7-9 chains (v10j): that bonus made tall-board
+      // 7-8 chain fires win over building one more move. Digging
+      // fires (<7) and real big fires (>=10) keep it.
+      if (dangerOf(st.board).dangerous && res.chains >= 3 && (res.chains < 7 || res.chains >= 10)) v += 2000;
       if (res.chains >= 8) v += (res.chains - 7) * 600;
       if (res.chains >= 10) v += (res.chains - 9) * 1200;
       if (res.chains >= 12) v += (res.chains - 11) * 1500;
@@ -2165,7 +2242,7 @@ if (typeof module !== 'undefined' && module.exports) {
     heightsOf, isDead, findGroups, resolve, pieceCells, applyCells,
     placements, humanReachable, dropOjama, virtualChains, potential1, potential2, tailLinkValue, gtrScore, evalBoard, evalBoardFull, fireGeneric,
     normalRootValue, feverRootValue, absorbCap, wasteFirePenalty, emergencyDigFactor, parseOppBoard, evalOpponent, oppEvalCached, isKillFire, tornPenalty, planFromState, stateFromArgs,
-    planFromArgs, getDebugLines, SHAPES, AXIS_INDEX, groupBonus, colorBonus,
+    planFromArgs, getDebugLines, allClearAimValue, dangerOf, SHAPES, AXIS_INDEX, groupBonus, colorBonus,
     PLAN_BUDGET_MS, BEAM_WIDTH, MAX_PIECES,
   };
 }
