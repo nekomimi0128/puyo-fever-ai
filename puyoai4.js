@@ -1,4 +1,9 @@
 'use strict';
+/* v11f: two-layer warning ojama. layer1=normal field, layer2=fever field
+ * (bridge: puyo_お邪魔[1]/[2]). Fever: only layer2 falls; layer1 stays
+ * but is offsettable; at fever end layer2 merges into layer1; attack
+ * surplus counts only after BOTH layers are offset. Normal: merged
+ * total is the falling amount. */
 /*
  * Puyo Puyo Fever 1P AI v7 — TurboWarp custom extension.
  * (Extension id / block interface intentionally unchanged from v4 —
@@ -1872,6 +1877,21 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
   return { value: v, board };
 }
 
+
+// Two-layer warning ojama (v11f). Returns falling amount for the
+// current field plus each layer. layer2 is authoritative for the
+// fever-field drop; the warn-difference derivation is the fallback
+// when the bridge reports no layer split.
+function warningLayers(st) {
+  const layer1 = Math.max(0, Math.floor(st.layer1 || 0));
+  const layer2 = Math.max(0, Math.floor(st.layer2 || 0));
+  const derived = Math.min(30, Math.max(0, (st.oppWarn || 0) - (st.myWarn || 0) - (st.keep || 0)));
+  let falling;
+  if (st.fever) falling = Math.min(30, layer2 > 0 ? layer2 : derived);
+  else falling = Math.max(derived, Math.min(30, layer1 + layer2));
+  return { layer1, layer2, falling, total: layer1 + layer2 };
+}
+
 // Root-move context value, fever state.
 function feverRootValue(res, st, rate, incoming, chainTable) {
   const gen = Math.floor(res.score / rate);
@@ -1918,8 +1938,17 @@ function feverRootValue(res, st, rate, incoming, chainTable) {
       v -= 3000 + (st.req - res.chains) * 2500;
       v += allClearAimValue(res, true, st.req); // v9: sub-req fires can still aim at all-clear
     }
-    const surplus = Math.max(0, gen - layers); // two-layer offset first
+    const surplus = Math.max(0, gen - layers); // attack only after BOTH layers offset
     v += genValue(surplus, 10);
+    // Offset credit: generated ojama first cancels the fever layer
+    // (the one that can fall now), then the normal layer (offsettable
+    // during fever, merges at fever end). Leftover pending is a
+    // liability that grows as remain shrinks toward the merge.
+    const offFever = Math.min(gen, Math.max(0, st.layer2 || 0));
+    const offNormal = Math.min(Math.max(0, gen - offFever), Math.max(0, st.layer1 || 0));
+    v += offFever * 25 + offNormal * 12;
+    const leftover = Math.max(0, layers - gen);
+    if (leftover > 0) v -= leftover * (st.remain <= 6 ? 45 : 18);
     v += res.erasedOjama * 9;
     if (st.remain <= 4 && !success) v -= 8000;
   } else {
@@ -2050,7 +2079,8 @@ function planFromState(st) {
   // curve instead of a flat markup.
   const horizonSec = TUNE.marginHorizonSec != null ? TUNE.marginHorizonSec : 20;
   st.rateProj = rateAt(rates, (st.elapsed || 0) + horizonSec);
-  const incoming = Math.min(30, Math.max(0, (st.oppWarn || 0) - (st.myWarn || 0) - (st.keep || 0)));
+  const warn = warningLayers(st);
+  const incoming = warn.falling; // fever: layer2 only; normal: merged total
   const queue = st.queue || [];
   if (!queue.length || !st.board) return null;
   const budgetMs = st.budgetMs != null ? st.budgetMs : (TUNE.budgetMs != null ? TUNE.budgetMs : PLAN_BUDGET_MS);
@@ -2312,7 +2342,7 @@ function planFromState(st) {
     const pot0 = rootPotential(st, chainTable);
     const lines = [];
     const field0 = fieldOf(st.board);
-    lines.push(`fever=${st.fever ? 1 : 0} req=${st.req} quiet=${quiet ? 1 : 0} incoming=${incoming} spawnH=${spawnH0} avgH=${field0.avgH.toFixed(1)} low=${field0.lowCols} maxH=${field0.maxH} discF=${field0.discF} turn=${Math.round(structureValue(st.board).turnaround)} upper=${Math.round(structureValue(st.board).upper)} pot=${pot0} elapsed=${st.elapsed || 0} rate=${rate} queue=${queue.length}`);
+    lines.push(`fever=${st.fever ? 1 : 0} req=${st.req} quiet=${quiet ? 1 : 0} incoming=${incoming} layer1=${warn.layer1} layer2=${warn.layer2} spawnH=${spawnH0} avgH=${field0.avgH.toFixed(1)} low=${field0.lowCols} maxH=${field0.maxH} discF=${field0.discF} turn=${Math.round(structureValue(st.board).turnaround)} upper=${Math.round(structureValue(st.board).upper)} pot=${pot0} elapsed=${st.elapsed || 0} rate=${rate} queue=${queue.length}`);
     const bc = bestKey.res;
     lines.push(`chosen x=${bestKey.px} d=${bestKey.d} chains=${bc.chains} score=${bc.score} acc=${r0(bestKey.acc)} rootRank=${r0(bestKey.rank)} finalVal=${r0(bestVal)} potPost=${bestKey.pot} spawnHPost=${bestKey.spawnH}`);
     if (bc.chains > 0 && !st.fever) {
@@ -2498,7 +2528,7 @@ if (typeof module !== 'undefined' && module.exports) {
     heightsOf, isDead, findGroups, resolve, pieceCells, applyCells,
     placements, humanReachable, keySequence, dropOjama, virtualChains, potential1, potential2, tailLinkValue, gtrScore, evalBoard, evalBoardFull, fireGeneric,
     normalRootValue, feverRootValue, absorbCap, wasteFirePenalty, emergencyDigFactor, parseOppBoard, evalOpponent, oppEvalCached, isKillFire, tornPenalty, planFromState, stateFromArgs,
-    planFromArgs, getDebugLines, allClearAimValue, dangerOf, fieldOf, mainlineDiscF, structureValue, SHAPES, AXIS_INDEX, groupBonus, colorBonus,
+    planFromArgs, getDebugLines, warningLayers, allClearAimValue, dangerOf, fieldOf, mainlineDiscF, structureValue, SHAPES, AXIS_INDEX, groupBonus, colorBonus,
     PLAN_BUDGET_MS, BEAM_WIDTH, MAX_PIECES,
   };
 }
