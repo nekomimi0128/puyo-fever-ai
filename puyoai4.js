@@ -170,6 +170,16 @@
  * potential1 to already exceed the fire (a seed board's potential
  * is normally exactly req, so the old gate almost never fired).
  *
+ * v11c (Hakuho 2026-12-12): key-input bridge order. A 3-puyo
+ * (axis '2') placement at px=6, d=2/3 is legal and reachable —
+ * its cells occupy columns 5-6 — but only if the piece rotates
+ * BEFORE sliding right: at spawn (px=3, d=0) the same piece spans
+ * px..px+1, so sliding first walls out at px=5 and a
+ * repeat-until puyo_x=6 loop never ends. Evaluation/search are
+ * unchanged from v11b; the sb3 bridge now rotates first, then
+ * slides, with bounded key pulses (keySequence below documents
+ * the order the bridge implements).
+ *
  * All heavy work (engine-faithful simulation + beam search + evaluation)
  * lives here in JavaScript. The Scratch side is a thin bridge in the AI
  * sprite: once per tsuno it serializes the game state into the `plan`
@@ -666,6 +676,25 @@ function humanReachable(board, cells, px, preH) {
     }
   }
   return true;
+}
+
+// Key-input sequence the sb3 bridge performs for a planned (px, d):
+// ROTATE FIRST at the spawn column, then slide in the final
+// orientation, then drop. Order matters at the walls: a 3-puyo
+// (axis '2') at d=0 spans px..px+1, so px=6 is unreachable until
+// it has rotated to d=2/3 (spanning px-1..px) — sliding first
+// hangs forever at px=5 (Hakuho 2026-12-12). Rotation key follows
+// the bridge convention: d=1 uses the +1 key once; d=2/3 use the
+// -1 key until puyo_d matches. Returns ai_key bit strings.
+function keySequence(px, d) {
+  const seq = [];
+  const dd = ((d % 4) + 4) % 4;
+  if (dd === 1) seq.push('00000100');
+  else for (let i = 0; i < dd; i++) seq.push('00001000');
+  const dx = px - SPAWN_AXIS_COL;
+  for (let i = 0; i < Math.abs(dx); i++) seq.push(dx < 0 ? '00010000' : '00100000');
+  seq.push('01000000'); // drop
+  return seq;
 }
 
 // Ojama drop exactly as the engine/AI model: floor(n/6) full rows on every
@@ -2414,7 +2443,7 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     parseBoard, parseInts, parseQueue, decodeBonus, rateAt,
     heightsOf, isDead, findGroups, resolve, pieceCells, applyCells,
-    placements, humanReachable, dropOjama, virtualChains, potential1, potential2, tailLinkValue, gtrScore, evalBoard, evalBoardFull, fireGeneric,
+    placements, humanReachable, keySequence, dropOjama, virtualChains, potential1, potential2, tailLinkValue, gtrScore, evalBoard, evalBoardFull, fireGeneric,
     normalRootValue, feverRootValue, absorbCap, wasteFirePenalty, emergencyDigFactor, parseOppBoard, evalOpponent, oppEvalCached, isKillFire, tornPenalty, planFromState, stateFromArgs,
     planFromArgs, getDebugLines, allClearAimValue, dangerOf, fieldOf, mainlineDiscF, structureValue, SHAPES, AXIS_INDEX, groupBonus, colorBonus,
     PLAN_BUDGET_MS, BEAM_WIDTH, MAX_PIECES,
