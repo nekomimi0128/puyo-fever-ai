@@ -1,5 +1,30 @@
 'use strict';
 /* Muse line: extension id 'puyoai4' (stable, existing sb3 blocks). GPT line uses id 'puyoai11' so both can be loaded in one project without conflict; dual sb3 switches via AI_ENGINE variable (keys m/g). */
+/* v12 (Hakuho 2026-12-13: fix Muse's losing patterns from the
+ * v11i-GPT ft5 log — main line one move late, fever seeds not
+ * extended with 1-2 chain repeats, no counterattack firepower,
+ * dekapuyo colour fixed):
+ * 1. Dekapuyo colour rotation: queue '1111,n,<initial 2-5>' and the
+ *    existing bridge form '5555,n' (initial = the repeated digit)
+ *    both parse; output d is the rotation-key count 0-3 choosing
+ *    the colour (every rotation key advances it, either direction,
+ *    so the existing rotate-first keySequence already performs it).
+ * 2. Fever sub-requirement root fires no longer get a blanket
+ *    defence bonus whenever incoming > 0 — that made 1-2 chain
+ *    seed failures win over building/extending. Defence value now
+ *    requires the drop to actually endanger the field or the fire
+ *    to fully offset the falling layer; otherwise graded seed
+ *    waste applies at the root as it already did in the beam.
+ *    Low-seed hold discount extends to req 9-10 with time left.
+ * 3. Counterattack: ojama surplus beyond a full offset is valued,
+ *    and firepower value in vs (oppEval present) is raised; quiet
+ *    solo/tokoton valuation is unchanged.
+ * 4. Normal-mode 1-2 chain partial-offset fires that neither dig
+ *    nor all-clear are penalised when the hit could have been
+ *    absorbed safely — small clears were breaking the main line
+ *    one move before completion. Lethal/unabsorbable hits exempt.
+ * Individual effects are not separately measured; v12 ships as a
+ * bundle against the v11f baseline. Debug line 1 gains keep=. */
 /* v11f: two-layer warning ojama. layer1=normal field, layer2=fever field
  * (bridge: puyo_お邪魔[1]/[2]). Fever: only layer2 falls; layer1 stays
  * but is offsettable; at fever end layer2 merges into layer1; attack
@@ -462,7 +487,17 @@ function parseQueue(str) {
     const code = (kv[0] || '').replace(/[^0-9]/g, '');
     const axis = (kv[1] || '1').trim().toLowerCase();
     if (code.length === 4 && AXIS_INDEX[axis] !== undefined) {
-      out.push({ code, axis });
+      // v12 dekapuyo: '1111,n,<initial colour 2-5>' (GPT queue form)
+      // and the Muse bridge form '5555,n' (initial = repeated
+      // digit) both carry the starting colour.
+      let initialColor = null;
+      if (axis === 'n') {
+        const raw = Number(kv[2]);
+        if (Number.isInteger(raw) && raw >= 2 && raw <= 5) initialColor = raw;
+        else if (/^([2-5])\1{3}$/.test(code)) initialColor = Number(code[0]);
+        else if (code === '1111') initialColor = 2;
+      }
+      out.push({ code, axis, initialColor });
     }
   }
   return out.slice(0, MAX_PIECES);
@@ -587,17 +622,34 @@ function resolve(boardIn, chainTable, minGroup) {
 
 // Cells a tsuno would occupy (before gravity), or null if any cell would
 // leave the playable columns. Each cell: {col, dy, color}.
-function pieceCells(code, axis, px, d) {
+// v12: dekapuyo colour advances once per rotation key in either
+// direction; for axis 'n' the output d is the rotation-key count
+// (0-3) selecting the colour, geometry is invariant across d.
+function bigPuyoColor(initialColor, rotations) {
+  const start = Number(initialColor);
+  const base = Number.isInteger(start) && start >= 2 && start <= 5 ? start : 2;
+  const steps = ((Math.trunc(Number(rotations) || 0) % 4) + 4) % 4;
+  return 2 + ((base - 2 + steps) % 4);
+}
+function isBigPuyo(code, axis) {
+  return axis === 'n' && (code === '1111' || /^([2-5])\1{3}$/.test(code));
+}
+function pieceCells(code, axis, px, d, initialColor) {
   const ai = AXIS_INDEX[axis];
   if (ai === undefined) return null;
   const shape = SHAPES[ai][d & 3];
+  const big = isBigPuyo(code, axis);
+  const bigColor = big
+    ? bigPuyoColor(initialColor != null ? initialColor
+        : (code === '1111' ? 2 : Number(code[0])), d)
+    : null;
   const cells = [];
   for (let k = 0; k < 4; k++) {
     const digit = code.charCodeAt(k) - 48;
     if (!(digit > 0)) continue;
     const col = px + shape[k][0];
     if (col < 1 || col > 6) return null;
-    cells.push({ col, dy: shape[k][1], color: digit });
+    cells.push({ col, dy: shape[k][1], color: big ? bigColor : digit });
   }
   if (cells.length === 0) return null;
   return cells;
@@ -640,7 +692,7 @@ function placements(board, piece) {
   const h = heightsOf(board);
   for (let px = 1; px <= 6; px++) {
     for (let d = 0; d < 4; d++) {
-      const cells = pieceCells(piece.code, piece.axis, px, d);
+      const cells = pieceCells(piece.code, piece.axis, px, d, piece.initialColor);
       if (!cells) continue;
       const placed = applyCells(board, cells, h);
       if (!placed) continue;
@@ -1388,6 +1440,16 @@ function evalBoardFullUncached(board, chainTable, fever) {
     for (let x = 1; x <= 6; x++) if (h[x] > 10) v -= (h[x] - 10) * 16;
   }
   if (maxH > 10) v -= (maxH - 10) * 22;
+  // v12: no-legal-move deaths (ft5 log: 4 of 5 losses ended with
+  // every placement above row 12 / snagged). Price columns already
+  // at the resting cap and a field with no low column left, so
+  // build lines keep an escape column instead of filling flat.
+  {
+    let capCols = 0;
+    for (let x = 1; x <= 6; x++) if (h[x] >= 12) capCols++;
+    v -= capCols * 700;
+    if (field.lowCols === 0) v -= 1200;
+  }
   // Fallen ojama carries no penalty of its own (Hakuho, 2026-12-10:
   // leeway evaluation applies only to warning/incoming ojama). It still
   // counts toward column height above. Only the diggable bonus remains:
@@ -1607,7 +1669,7 @@ function fireGeneric(res, rate, fever, req, parentPot, quiet, parentSpawnH, dept
   if (res.chains <= 0) return 0;
   const gen = Math.floor(res.score / rate);
   let v = res.chains * res.chains * 100 + res.erasedOjama * 9;
-  if (oppEval && (oppEval.dying || oppEval.threat)) v += genValue(gen, 5); // firepower only when it can hurt them (v10g)
+  if (oppEval && (oppEval.dying || oppEval.threat)) v += genValue(gen, 10); // v12: counterattack pressure in vs (was 5)
   v += allClearAimValue(res, fever, req, depth);
   if (fever && !res.allClear && res.chains < req) v -= 3000 + (req - res.chains) * 2500; // graded seed waste
   if (fever && req != null && (res.chains >= req || res.allClear)) {
@@ -1739,7 +1801,7 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
   const incomingEff = Math.ceil(incoming * rate / projRate);
   if (res.chains > 0) {
     v += res.chains * res.chains * 100 + res.erasedOjama * 9;
-    if (incoming > 0 || (st.oppEval && (st.oppEval.dying || st.oppEval.threat))) v += genValue(gen, 5); // v10g
+    if (incoming > 0 || (st.oppEval && (st.oppEval.dying || st.oppEval.threat))) v += genValue(gen, st.oppEval ? 12 : 5); // v10g; v12 vs counterattack weight
     v += allClearAimValue(res, false, null);
     if (res.allClear) v += 300; // + fever-time stock (+5s) small value
     if (incoming > 0) {
@@ -1756,10 +1818,35 @@ function normalRootValue(res, st, rate, incoming, chainTable) {
         // Opponent about to fire a big chain: offsetting now also
         // answers the coming attack, so it outranks absorbing.
         if (st.oppEval && st.oppEval.threat) bonus += 800;
+        // v12: surplus beyond the offset is counterattack ojama on
+        // the opponent — value it, or offsetting exactly and
+        // over-offsetting look the same and no pressure is built.
+        bonus += genValue(gen - incoming, 12);
         v += bonus;
       } else {
         v += genValue(gen, 6) + 250 + (fieldOf(st.board).avgH >= 7.5 ? 250 : 0)
           + (st.oppEval && st.oppEval.threat ? 400 : 0); // partial counter vs threat
+        // v12: a 1-2 chain that only partially offsets, neither
+        // digging nor all-clearing, breaks the main line for almost
+        // no defence when the hit could have been absorbed safely
+        // (ft5 log: repeated 1-chains while the opponent completed
+        // the main line). Lethal / crowded drops stay exempt —
+        // clearing to stop the fall is then correct.
+        // Fever entry is exempt: a small fire that fills the gauge
+        // is a counterattack, not waste.
+        let gaugeSteps = 0, cumScore = 0;
+        for (const sStep of (res.steps || [])) {
+          if (Math.floor(cumScore / rate) < incoming) gaugeSteps++;
+          cumScore += sStep.score;
+        }
+        if (res.chains <= 2 && !res.allClear && res.erasedOjama === 0
+            && incoming <= 20 && !(st.oppEval && st.oppEval.dying)
+            && (st.gauge || 0) + gaugeSteps < 7) {
+          const dropB = dropOjama(st.board, incomingEff);
+          if (!isDead(dropB) && !fieldOf(dropB).crowded) {
+            v -= res.chains === 1 ? 2600 : 1700;
+          }
+        }
       }
       // v10e: absorbable incoming does not excuse firing 3-7 chains
       // at the root either (offset bonus above otherwise made mid
@@ -1926,11 +2013,26 @@ function feverRootValue(res, st, rate, incoming, chainTable) {
         // value at stake instead; all-clear and already-extended
         // fires are exempt above.
         v -= st.req <= 6 ? 10000 : 4000; // v10h
+      } else if (!res.allClear && st.req >= 9 && st.req <= 10
+          && st.remain >= 10 && excess === 0) {
+        v -= 5000; // v12: extend a 9-10 seed too while time remains
       }
-    } else if (incoming > 0) {
-      // Fever-side danger: clearing at all prevents the drop — defense
+    } else if (incoming > 0 && (gen >= incoming
+        || isDead(dropOjama(st.board, incoming))
+        || fieldOf(dropOjama(st.board, incoming)).crowded)) {
+      // Fever-side danger: the fire fully offsets the falling layer
+      // or the drop itself would endanger the field — defence
       // outranks the seed-waste penalty.
       v += 2000 + res.erasedOjama * 9;
+    } else if (incoming > 0) {
+      // v12: blanket defence bonus removed. A sub-requirement 1-2
+      // chain against a safely absorbable hit was winning over
+      // building/extending the seed (ft5: success 2, failure 9-12).
+      // Graded seed waste applies, softened because clearing does
+      // still stop this turn's fall.
+      v -= (3000 + (st.req - res.chains) * 2500) * 0.7;
+      v += allClearAimValue(res, true, st.req);
+      v += res.erasedOjama * 9;
     } else {
       // Graded seed waste: fever continues at a lower seed level after
       // a sub-threshold clear, so the cost scales with the shortfall
@@ -1987,7 +2089,7 @@ function hashState(board, queue) {
   let hh = 2166136261 >>> 0;
   for (let i = 0; i < 160; i++) { hh ^= board[i]; hh = Math.imul(hh, 16777619); }
   for (const p of queue) {
-    const s = p.code + p.axis;
+    const s = p.code + p.axis + (p.initialColor || '');
     for (let i = 0; i < s.length; i++) { hh ^= s.charCodeAt(i); hh = Math.imul(hh, 16777619); }
   }
   return hh >>> 0;
@@ -2343,7 +2445,7 @@ function planFromState(st) {
     const pot0 = rootPotential(st, chainTable);
     const lines = [];
     const field0 = fieldOf(st.board);
-    lines.push(`fever=${st.fever ? 1 : 0} req=${st.req} quiet=${quiet ? 1 : 0} incoming=${incoming} layer1=${warn.layer1} layer2=${warn.layer2} spawnH=${spawnH0} avgH=${field0.avgH.toFixed(1)} low=${field0.lowCols} maxH=${field0.maxH} discF=${field0.discF} turn=${Math.round(structureValue(st.board).turnaround)} upper=${Math.round(structureValue(st.board).upper)} pot=${pot0} elapsed=${st.elapsed || 0} rate=${rate} queue=${queue.length}`);
+    lines.push(`fever=${st.fever ? 1 : 0} req=${st.req} quiet=${quiet ? 1 : 0} incoming=${incoming} layer1=${warn.layer1} layer2=${warn.layer2} keep=${st.keep || 0} spawnH=${spawnH0} avgH=${field0.avgH.toFixed(1)} low=${field0.lowCols} maxH=${field0.maxH} discF=${field0.discF} turn=${Math.round(structureValue(st.board).turnaround)} upper=${Math.round(structureValue(st.board).upper)} pot=${pot0} elapsed=${st.elapsed || 0} rate=${rate} queue=${queue.length}`);
     const bc = bestKey.res;
     lines.push(`chosen x=${bestKey.px} d=${bestKey.d} chains=${bc.chains} score=${bc.score} acc=${r0(bestKey.acc)} rootRank=${r0(bestKey.rank)} finalVal=${r0(bestVal)} potPost=${bestKey.pot} spawnHPost=${bestKey.spawnH}`);
     if (bc.chains > 0 && !st.fever) {
@@ -2528,7 +2630,7 @@ if (typeof module !== 'undefined' && module.exports) {
     parseBoard, parseInts, parseQueue, decodeBonus, rateAt,
     heightsOf, isDead, findGroups, resolve, pieceCells, applyCells,
     placements, humanReachable, keySequence, dropOjama, virtualChains, potential1, potential2, tailLinkValue, gtrScore, evalBoard, evalBoardFull, fireGeneric,
-    normalRootValue, feverRootValue, absorbCap, wasteFirePenalty, emergencyDigFactor, parseOppBoard, evalOpponent, oppEvalCached, isKillFire, tornPenalty, planFromState, stateFromArgs,
+    normalRootValue, feverRootValue, bigPuyoColor, isBigPuyo, absorbCap, wasteFirePenalty, emergencyDigFactor, parseOppBoard, evalOpponent, oppEvalCached, isKillFire, tornPenalty, planFromState, stateFromArgs,
     planFromArgs, getDebugLines, warningLayers, allClearAimValue, dangerOf, fieldOf, mainlineDiscF, structureValue, SHAPES, AXIS_INDEX, groupBonus, colorBonus,
     PLAN_BUDGET_MS, BEAM_WIDTH, MAX_PIECES,
   };
