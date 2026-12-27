@@ -2156,7 +2156,7 @@ function opponentPendingOjama(st) {
     + Math.max(0, Math.floor(Number(st && st.oppKeep) || 0));
 }
 function netOpponentFirepower(st, rawFirepower) {
-  return pendingOjama(rawFirepower, opponentPendingOjama(st));
+  return netFirepowerAfterOffset(rawFirepower, opponentPendingOjama(st));
 }
 
 // Keep the return commitment until a real incoming event is observed. Once
@@ -4504,8 +4504,8 @@ function predictOpponentFeverReturn(st, chainTable, rate, futureRate) {
   const secondScore = estimateFeverSeedScore(secondChains, chainTable);
   const projectedRate = Number(futureRate) >= 1 ? Number(futureRate) : Number(rate);
   const secondPower = Math.floor(secondScore / projectedRate);
-  const firstNetPower = pendingOjama(firstPower, pending);
-  const secondNetPower = pendingOjama(firstPower + secondPower, pending);
+  const firstNetPower = netFirepowerAfterOffset(firstPower, pending);
+  const secondNetPower = netFirepowerAfterOffset(firstPower + secondPower, pending);
   const returnAfterSeeds = firstNetPower > 0 ? 1 : (secondNetPower > 0 ? 2 : 3);
   return {
     valid: true, seed, pending, baseChains, firstChains, firstScore, firstPower, firstNetPower,
@@ -5266,6 +5266,17 @@ function incomingAmounts(st) {
   const normal = Math.min(30, Math.max(0, Math.floor(Number(st.layer1) || 0)));
   const fever = Math.min(30, Math.max(0, Math.floor(Number(st.feverDrop) || 0)));
   return { normal, fever, active: st.fever ? fever : normal };
+}
+
+// Net firepower after offsetting queued garbage. This is a forecast /
+// judgement value, not a physical drop batch, so it is NOT capped at 30:
+// a net value x is reported as-is whether x <= 30 or x > 30. The 30 cap
+// applies only where ojama actually fall onto a board (pendingOjama,
+// incomingAmounts, receiveOjama, dropOjama).
+function netFirepowerAfterOffset(rawFirepower, offset) {
+  const raw = Math.max(0, Math.floor(Number(rawFirepower) || 0));
+  const off = Math.max(0, Math.floor(Number(offset) || 0));
+  return Math.max(0, raw - off);
 }
 
 // The amount which actually remains to fall after the current clear.
@@ -7675,7 +7686,7 @@ if (typeof module !== 'undefined' && module.exports) {
     estimateFeverSeedScore, predictOpponentFeverReturn, updateOpponentReturnHorizon, updateOpponentReturnLatch, opponentPendingOjama, netOpponentFirepower, safelyAbsorbIncoming, opponentWouldDieFromAttack, shouldUseFeverReentryMode, shouldUseInterceptMode, updateOpponentChainSnapshot, getOpponentChainTracker, opponentChainRemaining, isOpponentChainClosing, shouldReleaseInterceptStockpile, stockpileSummary, stockpileValue, interceptEmergencyFire, viableInterceptHold, interceptSpendPenalty, getBattleForecast, rememberOwnPredictedFire, INTERCEPT_LOW_STOCKPILE,
     heightsOf, isDead, findGroups, resolve, pieceCells, applyCells,
     placements, humanReachable, keySequence, dropOjama, virtualChains, potential1, potential2, placementTriggersAtCell, tailLinkValue, gtrScore, gtrUpperBuildProfile, gtrBuildPhase, isOpeningTurnbackPhase, evalBoard, evalBoardFull, fireGeneric, firepowerSnapshot, boardEfficiencyStats,
-    normalRootValue, feverRootValue, incomingAmounts, pendingOjama, receiveOjama, gaugeGainWhileWarning, emergencyRootSafetyScore, absorbCap, wasteFirePenalty, emergencyDigFactor, emergencyMainlineFireBonus, ojamaDigBonus, feverEmergencyFireBonus, feverNoFirePenalty, feverWeakAbsorbBonus, applyFeverSuccessFireNG, isBigPuyoPiece, bigPuyoColor, parseOppBoard, evalOpponentQueue, evalOpponent, evalOpponentDuringChain, opponentEarlyHarassment, oppEvalCached, fallbackMove, fallbackRootFromCandidates, isKillFire, tornPenalty, planFromState, stateFromArgs, buildIdealFinalBuildBoard, makeIdealForecastPieceVariants,
+    normalRootValue, feverRootValue, incomingAmounts, pendingOjama, netFirepowerAfterOffset, receiveOjama, gaugeGainWhileWarning, emergencyRootSafetyScore, absorbCap, wasteFirePenalty, emergencyDigFactor, emergencyMainlineFireBonus, ojamaDigBonus, feverEmergencyFireBonus, feverNoFirePenalty, feverWeakAbsorbBonus, applyFeverSuccessFireNG, isBigPuyoPiece, bigPuyoColor, parseOppBoard, evalOpponentQueue, evalOpponent, evalOpponentDuringChain, opponentEarlyHarassment, oppEvalCached, fallbackMove, fallbackRootFromCandidates, isKillFire, tornPenalty, planFromState, stateFromArgs, buildIdealFinalBuildBoard, makeIdealForecastPieceVariants,
     planFromArgs, getDebugLines, allClearAimValue, dangerOf, fieldOf, mainlineDiscF, structureValue, SHAPES, AXIS_INDEX, groupBonus, colorBonus,
     PLAN_BUDGET_MS, BEAM_WIDTH, MAX_PIECES, MAX_SOFT_ABSORB_OJAMA,
     getLearningProfile, setLearningProfile, resetLearningProfile,
